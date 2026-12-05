@@ -24,4 +24,6 @@ ctest --test-dir build -C Release --output-on-failure
 cpack --config build/CPackConfig.cmake -C Release -B out
 ```
 
-GitHub Actions 在推送到 `main`、提交指向 `main` 的 PR 和手动运行时会构建、测试并上传 ZIP。推送与 `CMakeLists.txt` 工程版本一致的 `v*` 标签时，Actions 还会将 ZIP 发布到 Releases。
+GitHub Actions 使用 Visual Studio 2026。在本地使用同一版本时，请用 CMake 4.2 或更新版本，并将 `-G` 后的生成器改为 `'Visual Studio 18 2026'`。
+
+推送到 `main`、提交指向 `main` 的 PR 和手动运行时，Actions 会构建、测试并上传 ZIP。推送与 `CMakeLists.txt` 工程版本一致的 `v*` 标签时，Actions 还会将 ZIP 发布到 Releases。

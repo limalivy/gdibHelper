@@ -116,6 +116,24 @@ void RunTests() {
     Write(zip_path, Archive({{"GDIB-v9.8.7.6.zip", inner}}));
     const auto gdib = ReadPackage(zip_path);
     Check(gdib.edition == Edition::gdib, "read nested Actions artifact");
+
+    const Package* first_install_packages[] = {&gdia, &gdib};
+    for (const auto* package : first_install_packages) {
+        const std::wstring edition = EditionName(package->edition);
+        const auto clean_root = sandbox.path / (L"first-install-" + edition);
+        const auto clean_app_data = clean_root / L"LocalAppData";
+        const auto clean_game = clean_root / L"Grim Dawn";
+        fs::create_directories(clean_app_data);
+        fs::create_directories(clean_game / L"x64");
+        Check(!fs::exists(clean_app_data / L"GDIA") && !fs::exists(clean_app_data / L"GDIB"),
+              "both product folders are absent before first installation");
+        DeployFiles(clean_game, clean_app_data, *package);
+        Check(ReadFile(clean_app_data / edition / (edition + L".dll"), 512) == package->payload &&
+              ReadFile(clean_game / L"x64" / L"winmm.dll", 512) == package->proxy,
+              "first installation creates its product folder and writes both DLLs");
+        Check(!fs::exists(clean_app_data / (edition == L"GDIA" ? L"GDIB" : L"GDIA")),
+              "first installation creates only the selected product folder");
+    }
     Check(CompatibilityIssues(game, gdib).empty(), "compatible installation");
     ++game.game.size;
     ++game.engine.timestamp;

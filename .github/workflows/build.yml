@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: windows-2025
+    runs-on: windows-2025-vs2026
     steps:
       - name: 检出代码
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -21,7 +21,7 @@ jobs:
           persist-credentials: false
 
       - name: 配置 Visual C++ x64
-        run: cmake -S . -B build -G 'Visual Studio 17 2022' -A x64 -T host=x64
+        run: cmake -S . -B build -G 'Visual Studio 18 2026' -A x64 -T host=x64
 
       - name: 编译
         run: cmake --build build --config Release --parallel

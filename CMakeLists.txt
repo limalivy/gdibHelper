@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(GDIBHelper VERSION 1.0.0 LANGUAGES C CXX RC)
+project(GDIBHelper VERSION 1.0.1 LANGUAGES C CXX RC)
 
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "Build GDIB Helper with Visual C++ for Windows x64.")
