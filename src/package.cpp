@@ -99,7 +99,7 @@ Package ReadArchive(const Bytes& bytes, bool allow_wrapper) {
     const auto proxy = entries.find("winmm.dll");
     const auto manifest = entries.find("game-version.json");
     if ((gdia == entries.end()) == (gdib == entries.end()) || proxy == entries.end() || manifest == entries.end()) {
-        throw Error{L"安装包需要包含一份 GDIA.dll 或 GDIB.dll、winmm.dll 和 game-version.json。"};
+        throw Error{L"安装包需要包含盒子或 GDIA 的主 DLL、winmm.dll 和 game-version.json。"};
     }
     const auto manifest_bytes = zip.Extract(manifest->second, 64 * 1024);
     const auto edition = gdib != entries.end() ? Edition::gdib : Edition::gdia;
@@ -127,7 +127,7 @@ Package ReadArchive(const Bytes& bytes, bool allow_wrapper) {
     package.payload = zip.Extract((edition == Edition::gdib ? gdib : gdia)->second, kMaxDllSize);
     package.proxy = zip.Extract(proxy->second, kMaxDllSize);
     if (!IsX64Dll(package.payload) || ProxyEdition(package.proxy) != edition) {
-        throw Error{L"安装包中的 DLL 架构或 winmm.dll 归属与 GDIA/GDIB 不符。"};
+        throw Error{L"安装包中的 DLL 架构或 winmm.dll 归属与包类型不符。"};
     }
     return package;
 }

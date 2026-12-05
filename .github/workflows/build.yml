@@ -20,8 +20,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: 配置 Visual C++ x64
-        run: cmake -S . -B build -G 'Visual Studio 18 2026' -A x64 -T host=x64
+      - name: 配置 Visual C++ Win32
+        run: cmake -S . -B build -G 'Visual Studio 18 2026' -A Win32 -T host=x64
 
       - name: 编译
         run: cmake --build build --config Release --parallel

@@ -2,12 +2,15 @@
 
 在 Windows 10/11 x64 上安装和更新《恐怖黎明》的 GDIA / GDIB 装备盒子。安装工具使用 Visual C++ 和 Windows 原生界面，静态链接运行库，可以直接运行。
 
+安装助手使用 Win32 构建。它在启动时检查系统位数，并在 32 位 Windows 上提示需要使用 64 位系统。
+
 ## 安装和更新
 
 1. 从 [GDIB Helper Releases](https://github.com/limalivy/gdibHelper/releases) 下载并解压 `GDIBHelper-v*-windows-x64.zip`，运行 `GDIBHelper.exe`。
 2. 确认窗口显示的 Grim Dawn 安装目录及当前游戏版本。工具会查找 Steam 库，也可用「选择目录」手动指定包含 `x64` 子目录的游戏安装目录。
 3. 将 [GDIA / GDIB Actions](https://github.com/limalivy/gdia/actions) 中下载的产物 ZIP 拖入窗口，或拖到 `GDIBHelper.exe` 图标上。也支持 [GDIA / GDIB Releases](https://github.com/limalivy/gdia/releases) 的 `GDIA-v*.zip` 和 `GDIB-v*.zip`。Actions 产物里的内层 ZIP 会自动读取。
 4. 检查窗口显示的适配版本，退出游戏，再点「安装 / 更新」。
+5. 安装或更新成功后，窗口会弹出 Steam 设置图解。按图将启动选项设为「玩 Grim Dawn」（Windows x64），再点「我已完成设置」。盒子会随游戏启动，可以关闭安装助手，直接从 Steam 启动游戏。
 
 工具会读取游戏引擎版本，并在有 Steam 清单时核对构建号。它还会与包内 `game-version.json` 比较 `Game.dll` 和 `Engine.dll` 的大小和 PE 时间戳。发现不匹配时会显示差异并停用安装。引擎显示版本无法识别时，可以在两个模块指纹匹配后确定包所适配的版本。
 
@@ -18,10 +21,10 @@
 在仓库根目录使用 Visual Studio 2022 的 C++ 桌面工具集和 CMake 3.24 或更新版本。
 
 ```powershell
-cmake -S . -B build -G 'Visual Studio 17 2022' -A x64 -T host=x64
-cmake --build build --config Release --parallel
-ctest --test-dir build -C Release --output-on-failure
-cpack --config build/CPackConfig.cmake -C Release -B out
+cmake -S . -B build/win32 -G 'Visual Studio 17 2022' -A Win32 -T host=x64
+cmake --build build/win32 --config Release --parallel
+ctest --test-dir build/win32 -C Release --output-on-failure
+cpack --config build/win32/CPackConfig.cmake -C Release -B out
 ```
 
 GitHub Actions 使用 Visual Studio 2026。在本地使用同一版本时，请用 CMake 4.2 或更新版本，并将 `-G` 后的生成器改为 `'Visual Studio 18 2026'`。

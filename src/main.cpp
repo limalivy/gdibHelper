@@ -1,5 +1,6 @@
 #include "helper.h"
 #include "resource.h"
+#include "steam_guide.h"
 
 #include <windows.h>
 #include <commctrl.h>
@@ -12,7 +13,30 @@
 namespace {
 using namespace helper;
 using Microsoft::WRL::ComPtr;
-constexpr auto kTitle = L"GDIB Helper";
+constexpr auto kTitle = L"恐怖黎明装备盒子";
+
+bool Is64BitWindows() {
+    // 只有 64 位 Windows 提供用于运行 32 位程序的 WOW64 系统目录。
+    wchar_t directory[MAX_PATH]{};
+    return GetSystemWow64DirectoryW(directory, MAX_PATH) != 0;
+}
+
+INT_PTR CALLBACK UnsupportedSystemProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message == WM_INITDIALOG) {
+        return TRUE;
+    }
+    if (message == WM_CTLCOLORSTATIC && GetDlgCtrlID(reinterpret_cast<HWND>(lparam)) == IDC_SYSTEM_WARNING) {
+        const auto dc = reinterpret_cast<HDC>(wparam);
+        SetTextColor(dc, RGB(174, 25, 36));
+        SetBkMode(dc, TRANSPARENT);
+        return reinterpret_cast<INT_PTR>(GetSysColorBrush(COLOR_3DFACE));
+    }
+    if (message == WM_CLOSE || (message == WM_COMMAND && LOWORD(wparam) == IDCANCEL)) {
+        EndDialog(window, 0);
+        return TRUE;
+    }
+    return FALSE;
+}
 
 struct State {
     fs::path game_directory;
@@ -20,6 +44,10 @@ struct State {
     std::optional<Package> package;
     std::wstring zip_error;
 };
+
+const wchar_t* EditionLabel(Edition edition) {
+    return edition == Edition::gdib ? L"盒子" : EditionName(edition);
+}
 
 fs::path ChoosePath(HWND parent, bool folder) {
     ComPtr<IFileOpenDialog> picker;
@@ -36,7 +64,7 @@ fs::path ChoosePath(HWND parent, bool folder) {
     } else {
         constexpr COMDLG_FILTERSPEC filters[] = {{L"ZIP 安装包", L"*.zip"}};
         picker->SetFileTypes(1, filters);
-        picker->SetTitle(L"选择 GDIA / GDIB 安装包");
+        picker->SetTitle(L"选择盒子安装包");
     }
     const auto shown = picker->Show(parent);
     if (shown == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
@@ -58,7 +86,7 @@ void Refresh(HWND window, const State& state) {
     SetDlgItemTextW(window, IDC_ZIP_PATH, state.zip_path.c_str());
     std::wstring target_version;
     if (state.package) {
-        target_version = std::wstring(EditionName(state.package->edition)) + L" 适配 v" + state.package->version +
+        target_version = std::wstring(EditionLabel(state.package->edition)) + L" 适配 v" + state.package->version +
                          L"（x64）  ·  Steam 构建 " + std::to_wstring(state.package->steam_build);
     }
     SetDlgItemTextW(window, IDC_ZIP_VERSION, target_version.c_str());
@@ -171,10 +199,16 @@ INT_PTR CALLBACK DialogProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
             case IDC_INSTALL:
                 if (state->package && IsWindowEnabled(GetDlgItem(window, IDC_INSTALL))) {
                     InstallPackage(state->game_directory, *state->package);
-                    const auto result = std::wstring(EditionName(state->package->edition)) +
-                                        L" 安装完成。可以从 Steam 启动 Grim Dawn。";
-                    SetDlgItemTextW(window, IDC_STATUS, result.c_str());
-                    MessageBoxW(window, result.c_str(), kTitle, MB_OK | MB_ICONINFORMATION);
+                    const auto result = std::wstring(EditionLabel(state->package->edition)) + L" 安装 / 更新完成。";
+                    const auto status = result + L"\r\n盒子会随游戏启动。可以关闭安装助手，直接从 Steam 启动游戏。";
+                    SetDlgItemTextW(window, IDC_STATUS, status.c_str());
+                    try {
+                        ShowSteamGuide(window);
+                    } catch (const Error& error) {
+                        const auto guide_warning = result + L"\n\n" + error.message +
+                            L"\n在 Steam 打开 Grim Dawn 的「属性」和「通用」，将启动选项设为「玩 Grim Dawn」。";
+                        MessageBoxW(window, guide_warning.c_str(), kTitle, MB_OK | MB_ICONWARNING);
+                    }
                 }
                 return TRUE;
             case IDCANCEL:
@@ -198,6 +232,10 @@ INT_PTR CALLBACK DialogProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
 }
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
+    if (!Is64BitWindows()) {
+        return DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_UNSUPPORTED_SYSTEM), nullptr,
+                               UnsupportedSystemProc, 0) == -1 ? 1 : 0;
+    }
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE))) {
         MessageBoxW(nullptr, L"无法初始化 Windows 界面。", kTitle, MB_OK | MB_ICONERROR);
         return 1;
@@ -216,7 +254,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
                                         reinterpret_cast<LPARAM>(&state));
     CoUninitialize();
     if (result == -1) {
-        MessageBoxW(nullptr, L"无法打开 GDIB Helper 窗口。", kTitle, MB_OK | MB_ICONERROR);
+        MessageBoxW(nullptr, L"无法打开恐怖黎明装备盒子窗口。", kTitle, MB_OK | MB_ICONERROR);
         return 1;
     }
     return static_cast<int>(result);

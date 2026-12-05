@@ -67,7 +67,7 @@ void CheckTarget(const fs::path& proxy, const fs::path& local_app_data, Edition 
     const auto proxy_edition = has_proxy ? ProxyEdition(ReadFile(proxy, kMaxDllSize)) : std::nullopt;
     if (edition == Edition::gdia &&
         (proxy_edition == Edition::gdib || ExistingFile(local_app_data / L"GDIB" / L"GDIB.dll"))) {
-        throw Error{L"已检测到 GDIB 安装，禁止降级到 GDIA。请选择 GDIB 安装包。"};
+        throw Error{L"已检测到盒子安装，禁止降级到 GDIA。请选择盒子安装包。"};
     }
     if (has_proxy && !proxy_edition) {
         throw Error{L"x64\\winmm.dll 由未知或第三方组件提供，安装已停止。"};
@@ -172,7 +172,7 @@ void DeployFiles(const fs::path& game_directory, const fs::path& local_app_data,
         backup.Write(ReadFile(payload, kMaxDllSize));
     }
     if (!staged_payload.MoveTo(payload)) {
-        throw Error{WithWinError(L"无法替换 " + edition + L".dll。", GetLastError())};
+        throw Error{WithWinError(L"无法替换主 DLL。", GetLastError())};
     }
     if (!staged_proxy.MoveTo(proxy)) {
         const auto code = GetLastError();
@@ -196,7 +196,7 @@ void InstallPackage(const fs::path& game_directory, const Package& package) {
         throw Error{WithWinError(L"无法开始安装。", code)};
     }
     if (code == ERROR_ALREADY_EXISTS) {
-        throw Error{L"另一个 GDIB Helper 窗口正在安装，请稍后再试。"};
+        throw Error{L"另一个盒子窗口正在安装，请稍后再试。"};
     }
     const auto issues = CompatibilityIssues(ReadGame(game_directory), package);
     if (!issues.empty()) {

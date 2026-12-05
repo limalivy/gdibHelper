@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.24)
-project(GDIBHelper VERSION 1.0.1 LANGUAGES C CXX RC)
+project(GDIBHelper VERSION 1.0.2 LANGUAGES C CXX RC)
 
-if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
-    message(FATAL_ERROR "Build GDIB Helper with Visual C++ for Windows x64.")
+if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
+    message(FATAL_ERROR "Build GDIB Helper with Visual C++ for Win32 (-A Win32).")
 endif()
 
 set(CMAKE_CXX_STANDARD 17)
@@ -30,8 +30,8 @@ target_compile_definitions(helper PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NO
 target_compile_options(helper PUBLIC $<$<COMPILE_LANGUAGE:CXX>:/W4 /utf-8 /permissive->)
 target_link_libraries(helper PRIVATE miniz advapi32 ole32 shell32 uuid)
 
-add_executable(GDIBHelper WIN32 src/main.cpp src/app.rc)
-target_link_libraries(GDIBHelper PRIVATE helper comctl32 ole32 shell32 uuid)
+add_executable(GDIBHelper WIN32 src/main.cpp src/steam_guide.cpp src/app.rc)
+target_link_libraries(GDIBHelper PRIVATE helper comctl32 gdiplus ole32 shell32 shlwapi uuid)
 target_link_options(GDIBHelper PRIVATE /MANIFEST:NO)
 
 include(CTest)

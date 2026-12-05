@@ -4,10 +4,12 @@
 #pragma code_page(65001)
 
 1 RT_MANIFEST "app.manifest"
+IDR_STEAM_PROPERTIES RCDATA "guide/steam-library-properties.png"
+IDR_STEAM_LAUNCH_OPTIONS RCDATA "guide/steam-launch-options.png"
 
 IDD_MAIN DIALOGEX 0, 0, 428, 247
 STYLE DS_SETFONT | DS_CENTER | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
-CAPTION "GDIB Helper · 安装和更新"
+CAPTION "恐怖黎明装备盒子 · 安装和更新"
 FONT 10, "Microsoft YaHei UI", 400, 0, 1
 BEGIN
     LTEXT          "Grim Dawn 安装目录", -1, 14, 11, 330, 11
@@ -15,7 +17,7 @@ BEGIN
     PUSHBUTTON     "选择目录…", IDC_PICK_GAME, 348, 23, 66, 17
     LTEXT          "", IDC_GAME_VERSION, 14, 44, 400, 13
 
-    CONTROL        "将 GDIA / GDIB 的 Actions 产物 ZIP 拖到这里", IDC_DROP, "Static",
+    CONTROL        "将盒子的ZIP文件拖到这里", IDC_DROP, "Static",
                    SS_CENTER | SS_CENTERIMAGE | WS_BORDER, 14, 66, 400, 34
     EDITTEXT       IDC_ZIP_PATH, 14, 106, 326, 15, ES_READONLY | ES_AUTOHSCROLL | WS_TABSTOP
     PUSHBUTTON     "选择 ZIP…", IDC_PICK_ZIP, 348, 105, 66, 17
@@ -23,4 +25,25 @@ BEGIN
 
     LTEXT          "", IDC_STATUS, 14, 147, 400, 63
     DEFPUSHBUTTON  "安装 / 更新", IDC_INSTALL, 335, 218, 79, 19, WS_DISABLED
+END
+
+IDD_STEAM_GUIDE DIALOGEX 0, 0, 480, 320
+STYLE DS_SETFONT | DS_CENTER | WS_CAPTION | WS_SYSMENU
+CAPTION "安装 / 更新完成 · Steam 启动设置"
+FONT 10, "Microsoft YaHei UI", 400, 0, 1
+BEGIN
+    LTEXT          "在 Steam 的 Grim Dawn 游戏页点击齿轮，再选择「属性」。", IDC_GUIDE_PROPERTIES_TEXT, 14, 8, 452, 13
+    CONTROL        "Steam 库的属性菜单", IDC_GUIDE_PROPERTIES_IMAGE, "Static", SS_OWNERDRAW, 14, 27, 452, 76
+    LTEXT          "在「通用」的「启动选项」中选「玩 Grim Dawn」，然后关闭属性窗口。", IDC_GUIDE_LAUNCH_TEXT, 14, 112, 452, 13
+    CONTROL        "Steam 通用页中的启动选项", IDC_GUIDE_LAUNCH_IMAGE, "Static", SS_OWNERDRAW, 14, 131, 452, 155
+    DEFPUSHBUTTON  "我已完成设置", IDOK, 394, 295, 72, 18
+END
+
+IDD_UNSUPPORTED_SYSTEM DIALOGEX 0, 0, 320, 83
+STYLE DS_SETFONT | DS_CENTER | WS_CAPTION | WS_SYSMENU
+CAPTION "恐怖黎明装备盒子"
+FONT 10, "Microsoft YaHei UI", 400, 0, 1
+BEGIN
+    LTEXT          "当前系统不支持装备盒子。请使用 64 位 Windows。", IDC_SYSTEM_WARNING, 14, 14, 292, 30
+    DEFPUSHBUTTON  "关闭", IDCANCEL, 234, 53, 72, 18
 END
