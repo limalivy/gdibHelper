@@ -1,0 +1,12 @@
+#pragma once
+
+#define IDD_MAIN 101
+#define IDC_GAME_PATH 1001
+#define IDC_GAME_VERSION 1002
+#define IDC_PICK_GAME 1003
+#define IDC_DROP 1004
+#define IDC_PICK_ZIP 1005
+#define IDC_ZIP_PATH 1006
+#define IDC_ZIP_VERSION 1007
+#define IDC_STATUS 1008
+#define IDC_INSTALL 1009
