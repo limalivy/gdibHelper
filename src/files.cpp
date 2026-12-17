@@ -26,6 +26,10 @@ const wchar_t* EditionName(Edition edition) {
     return edition == Edition::gdib ? L"GDIB" : L"GDIA";
 }
 
+const wchar_t* EditionLabel(Edition edition) {
+    return edition == Edition::gdib ? L"盒子" : L"GDIA";
+}
+
 Bytes ReadFile(const fs::path& path, std::size_t limit) {
     std::ifstream stream(path, std::ios::binary | std::ios::ate);
     if (!stream) {

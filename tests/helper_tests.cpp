@@ -1,12 +1,16 @@
-#include "helper.h"
+#include "file_ops.h"
 
 #include <windows.h>
 #include <objbase.h>
 #include <miniz.h>
+#include <winsqlite/winsqlite3.h>
 
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <iterator>
+#include <memory>
 #include <stdexcept>
 
 namespace {
@@ -88,7 +92,290 @@ struct Sandbox {
     }
 };
 
+Bytes Hex(std::string_view text) {
+    Bytes bytes;
+    for (std::size_t index = 0; index < text.size(); index += 2) {
+        bytes.push_back(static_cast<std::uint8_t>(std::stoi(std::string(text.substr(index, 2)), nullptr, 16)));
+    }
+    return bytes;
+}
+
+template <typename T>
+void AddNumber(Bytes& bytes, T value) {
+    const auto* start = reinterpret_cast<const std::uint8_t*>(&value);
+    bytes.insert(bytes.end(), start, start + sizeof(value));
+}
+
+Bytes Ias(std::uint16_t version, std::uint32_t stack = 1) {
+    Bytes bytes;
+    AddNumber(bytes, version);
+    AddNumber<std::uint32_t>(bytes, 1);
+    const auto text = [&](std::string_view value) {
+        bytes.push_back(static_cast<std::uint8_t>(value.size()));
+        bytes.insert(bytes.end(), value.begin(), value.end());
+    };
+    text("records/items/test/ias.dbr");
+    for (int index = 0; index < 4; ++index) {
+        text("");
+    }
+    AddNumber<std::uint32_t>(bytes, 31337);
+    text("");
+    text("");
+    AddNumber<std::uint32_t>(bytes, 0);
+    text("");
+    AddNumber<std::uint32_t>(bytes, 0);
+    AddNumber<std::uint32_t>(bytes, 0);
+    AddNumber<std::uint16_t>(bytes, 0);
+    AddNumber(bytes, stack);
+    bytes.insert(bytes.end(), {0, 0});  // 普通、资料片标记
+    text("");
+    if (version == 1) {
+        AddNumber<std::uint64_t>(bytes, 5);
+    } else {
+        text("");
+        text("fictional-ias-id");
+    }
+    if (version >= 3) {
+        bytes.push_back(0);
+    }
+    if (version >= 6) {
+        text("records/items/test/ascendant.dbr");
+        text("");
+        AddNumber<std::uint32_t>(bytes, 3);
+    }
+    if (version == 7) {
+        AddNumber<std::uint32_t>(bytes, 4);
+    }
+    return bytes;
+}
+
+void TestMigration(const fs::path& root) {
+    const auto app_data = root / L"存档测试";
+    const auto gdib = app_data / L"GDIB";
+    fs::create_directories(gdib);
+    const auto main = gdib / L"items.gsv";
+    const auto wal = gdib / L"items.wal";
+    // GSV2 中有 id 2 和 4。WAL 删除 4，保留新增的 70，并分配后删除了 78。
+    const auto original_main = Hex(
+        "8947445356000d0a020000003200000057040000000000000700000000000000ae080000000000009578"
+        "7a785834267f7200000000000000020000004bae1cd68947490a01001f0002000000dd416a1a80808080"
+        "080b00000005820d746573742f6f726967696e616cf40303123400a90e48778947490a01002b00040000"
+        "00ba5beaa0000c0000000000237265636f7264732f6974656d732f746573742f72656d6f7665645f6261"
+        "73652e6462722ce82dde894744454e440d0a020000003200000057040000000000000700000000000000"
+        "ae0800000000000095787a785834267f72000000000000000200000096e3695f");
+    const auto original_wal = Hex(
+        "4744494157483032020000009096ed6d57040000000000000700000000000000ae080000000000009578"
+        "7a785834267f020000003200000000000000000000004744494157523032010000000200000004000000"
+        "df1fc96e0000000047444941575230320200000001002b00460000008fafaecb413015e4000d00000000"
+        "00237265636f7264732f6974656d732f746573742f6f726967696e616c5f77616c2e6462724744494157"
+        "5230320300000001002a004e000000aa18e35e905a6f17000e0000000000227265636f7264732f697465"
+        "6d732f746573742f72656d6f7665645f77616c2e646272474449415752303204000000020000004e0000"
+        "0096d0c30200000000");
+    Write(main, original_main);
+    Write(wal, original_wal);
+
+    const auto iagd_data = app_data / L"EvilSoft" / L"IAGD" / L"data";
+    RequireNoPendingIagd(app_data);
+    Check(!fs::exists(gdib / L"import"), "preflight does not create the inbox");
+    Check(FindIagdDatabase(iagd_data).empty(), "missing IAGD location allows manual selection");
+    fs::create_directories(iagd_data);
+    const auto debug_database = iagd_data / L"userdata-test.db";
+    Write(debug_database, AsBytes("fictional debug database path"));
+    Check(FindIagdDatabase(iagd_data) == debug_database, "find the IAGD debug database when used alone");
+    const auto database = iagd_data / L"userdata.db";
+    sqlite3* raw = nullptr;
+    const int opened = sqlite3_open(database.u8string().c_str(), &raw);
+    const std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(raw, sqlite3_close);
+    Check(opened == SQLITE_OK, "open IAGD fixture");
+    Check(sqlite3_exec(db.get(), R"(
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE PlayerItem (BaseRecord TEXT, Seed INTEGER, StackCount INTEGER, IsHardcore INTEGER,
+            CloudId TEXT, TransmuteRecord TEXT, PrefixRecord TEXT, SuffixRecord TEXT, ModifierRecord TEXT,
+            MateriaRecord TEXT, RelicCompletionBonusRecord TEXT, RelicSeed INTEGER, EnchantmentRecord TEXT,
+            EnchantmentSeed INTEGER, AscendantAffixNameRecord TEXT, AscendantAffix2hNameRecord TEXT,
+            RerollsUsed INTEGER, AffixRerollsUsed INTEGER, MateriaCombines INTEGER, PrefixRarity INTEGER,
+            Mod TEXT, created_at INTEGER, UNKNOWN INTEGER);
+        INSERT INTO PlayerItem VALUES ('records/items/test/iagd.dbr', -1, 1, 0, 'fictional-db-id',
+            'records/items/test/transmute.dbr', 'prefix.dbr', 'suffix.dbr', 'modifier.dbr',
+            'materia.dbr', 'relic.dbr', 123, 'enchantment.dbr', 456, 'asc1.dbr', 'asc2.dbr',
+            7, 8, 3, 2, 'fictional mod', 1680000000001, 12345);
+        INSERT INTO PlayerItem VALUES ('records/items/test/iagd_hc.dbr', 374, 2, 1, NULL,
+            NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL);
+        INSERT INTO PlayerItem (StackCount, IsHardcore) VALUES (0, 0);
+    )", nullptr, nullptr, nullptr) == SQLITE_OK, "populate IAGD fixture");
+    const auto source = FindIagdSources(app_data, app_data).database;
+    Check(source == database, "prefer the installed IAGD database for migration");
+    Check(FindIagdSources(app_data, root).database == database, "fall back to Windows local app data");
+    Check(FindIagdSources(root, app_data).database == database, "respect IAGD's local app data override");
+    Check(fs::is_regular_file(source.wstring() + L"-wal"), "IAGD fixture uses SQLite WAL");
+    const auto source_bytes = ReadFile(source, 65536);
+    const auto pending = gdib / L"import" / L"iagd.wal";
+    {
+        const Handle blocked(CreateFileW(wal.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        Check(blocked.valid(), "lock active WAL against any access");
+        const auto result = MigrateIagd(source, app_data);
+        Check(result.normal == 1 && result.hardcore == 2 && result.empty_stacks == 1 &&
+              result.pending == pending && result.history_saved, "preserve modes and split a stack of two");
+        Check(FindIagdSources(app_data, app_data).previous.empty(), "do not offer a database twice");
+    }
+    Check(ReadFile(main, 65536) == original_main && ReadFile(source, 65536) == source_bytes &&
+          ReadFile(wal, 65536) == original_wal && !fs::exists(gdib / L"library.lock"),
+          "do not access the active library or change the source");
+
+    const auto packet = ReadFile(pending, 65536);
+    Check(packet.size() > 64 && std::memcmp(packet.data(), "GDIAWH02", 8) == 0 &&
+          std::memcmp(packet.data() + 56, "IAGDIMP1", 8) == 0 && packet[48] == 3, "standalone import header");
+    std::size_t position = 64;
+    for (std::uint32_t id = 1; id <= 3; ++id) {
+        Check(position + 28 <= packet.size(), "new WAL frame header");
+        std::uint32_t actual = 0;
+        std::uint16_t length = 0;
+        std::memcpy(&actual, packet.data() + position + 16, sizeof(actual));
+        std::memcpy(&length, packet.data() + position + 14, sizeof(length));
+        Check(actual == id && packet[position + 12] == 1, "only ADD frames with temporary ids");
+        position += 28 + length;
+    }
+    Check(position == packet.size(), "exactly three added WAL frames");
+    Rejected([&] { RequireNoPendingIagd(app_data); }, L"已有待导入");
+    Rejected([&] { MigrateIagd(source, app_data); }, L"已有待导入");
+    Check(ReadFile(pending, 65536) == packet, "never overwrite a waiting import");
+    const auto local = pending.parent_path() / L"iagd.local.wal";
+    const auto cloud = pending.parent_path() / L"iagd.12345.wal";
+    fs::rename(pending, local);
+    Rejected([&] { MigrateIagd(source, app_data); }, L"已绑定本地装备库");
+    fs::rename(local, cloud);
+    Rejected([&] { MigrateIagd(source, app_data); }, L"已绑定 Steam 账号");
+    const auto copy = pending.parent_path() / L"iagd.backup.wal";
+    fs::rename(cloud, copy);
+    Check(MigrateIagd(source, app_data).cancelled && !fs::exists(pending), "default to cancel on repeat");
+    Check(sqlite3_exec(db.get(), "UPDATE PlayerItem SET created_at=42", nullptr, nullptr, nullptr) == SQLITE_OK,
+          "change only metadata in the SQLite WAL");
+    bool prompted = false;
+    const auto cancelled = MigrateIagd(source, app_data, [&] { prompted = true; return false; });
+    Check(prompted && cancelled.cancelled && !fs::exists(pending), "ignore timestamps when detecting repeats");
+    Check(sqlite3_exec(db.get(), R"(
+        UPDATE PlayerItem SET StackCount=1 WHERE IsHardcore=1;
+        INSERT INTO PlayerItem SELECT * FROM PlayerItem WHERE IsHardcore=1;
+        UPDATE PlayerItem SET rowid=50 WHERE CloudId IS NOT NULL;
+    )", nullptr, nullptr, nullptr) == SQLITE_OK, "split and reorder the same items");
+    Check(MigrateIagd(source, app_data).cancelled, "ignore row order and stack grouping");
+    Check(MigrateIagd(source, app_data, [] { return true; }).pending == pending && ReadFile(copy, 65536) == packet,
+          "unrelated backup does not block staging or get overwritten");
+    fs::remove(pending);
+    Check(sqlite3_exec(db.get(), "UPDATE PlayerItem SET StackCount=3 WHERE IsHardcore=1", nullptr, nullptr, nullptr)
+          == SQLITE_OK, "change the stack in the SQLite WAL");
+    Check(MigrateIagd(source, app_data).pending == pending, "changed quantity is a new batch");
+    fs::remove(pending);
+    Check(sqlite3_exec(db.get(), "UPDATE PlayerItem SET StackCount=1 WHERE IsHardcore=1", nullptr, nullptr, nullptr)
+          == SQLITE_OK, "restore the original batch");
+    Check(MigrateIagd(source, app_data).cancelled && !fs::exists(pending), "detect A after A then B in one database");
+
+    const auto empty_app_data = root / L"新库";
+    fs::create_directory(empty_app_data);
+    const auto ias = root / L"装备备份.ias";
+    for (std::uint16_t format = 1; format <= 7; ++format) {
+        const auto recipient = empty_app_data / std::to_wstring(format);
+        fs::create_directory(recipient);
+        Write(ias, Ias(format));
+        const auto imported = MigrateIagd(ias, recipient);
+        Check(imported.normal == 1 && fs::is_regular_file(imported.pending) &&
+              !fs::exists(recipient / L"GDIB" / L"items.gsv") && !fs::exists(recipient / L"GDIB" / L"items.wal"),
+              "read supported .ias version without creating a vault");
+    }
+    const auto broken_recipient = empty_app_data / L"bad";
+    fs::create_directory(broken_recipient);
+    const auto previous = empty_app_data / L"7";
+    Check(FindIagdSources(previous, previous).previous == ias, "remember a manually chosen Unicode path");
+    fs::remove(previous / L"GDIB" / L"import" / L"iagd.wal");
+    const auto renamed = root / L"改名.ias";
+    fs::rename(ias, renamed);
+    Check(FindIagdSources(previous, previous).previous.empty(), "do not suggest a missing file");
+    Check(MigrateIagd(renamed, previous).cancelled, "renaming a file does not bypass repeat detection");
+    Check(FindIagdSources(previous, previous).previous.empty(), "cancelling does not update the remembered path");
+    const auto history = previous / L"GDIB" / L"helper-iagd-last.json";
+    // 旧版仅记录 Ias(7) 这一批的摘要。升级后先提交 B，仍要识别旧版的 A。
+    Write(history, AsBytes(R"({"source":"A.ias","sha256":[190,5,158,68,224,36,62,141,113,35,35,101,74,84,140,205,68,250,117,40,114,17,231,28,207,17,88,63,190,112,57,108]})"));
+    Check(MigrateIagd(renamed, previous).cancelled, "detect a legacy submission before upgrading");
+    Write(ias, Ias(7, 2));
+    const auto second = MigrateIagd(ias, previous);
+    Check(second.history_saved && fs::remove(second.pending), "submit batch B after legacy A");
+    const auto saved = ReadFile(history, 65536);
+    Check(MigrateIagd(renamed, previous).cancelled && !fs::exists(second.pending) &&
+          ReadFile(history, 65536) == saved && FindIagdSources(previous, previous).previous == ias,
+          "cancelling legacy A after B preserves all history and the last source");
+    const auto confirmed = MigrateIagd(renamed, previous, [] { return true; });
+    Check(confirmed.history_saved && fs::remove(confirmed.pending) &&
+          FindIagdSources(previous, previous).previous == renamed, "allow explicit resubmission of A");
+    Check(MigrateIagd(ias, previous).cancelled, "confirming A does not forget B");
+    Check(MigrateIagd(ias, previous, [] { return true; }).history_saved && fs::remove(second.pending) &&
+          ReadFile(history, 65536) == saved, "resubmissions do not grow the history");
+    Write(history, AsBytes("broken"));
+    Check(FindIagdSources(previous, previous).previous.empty(), "ignore malformed history");
+    const auto damaged = MigrateIagd(renamed, previous);
+    Check(!damaged.history_saved && fs::remove(damaged.pending) && ReadFile(history, 65536) == AsBytes("broken"),
+          "do not overwrite unreadable history with a single submission");
+    {
+        const Handle blocked(CreateFileW(history.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        Check(blocked.valid(), "lock history");
+        const auto staged = MigrateIagd(renamed, previous);
+        Check(!staged.history_saved && fs::is_regular_file(staged.pending), "history failure does not undo staging");
+    }
+    auto incomplete = Ias(7);
+    incomplete[2] = 2;  // The first record is valid, and the second is absent.
+    Write(ias, incomplete);
+    Rejected([&] { MigrateIagd(ias, broken_recipient); }, L"截断");
+    Check(FindIagdSources(broken_recipient, broken_recipient).previous.empty(), "never remember a failed submission");
+    Check(!fs::exists(broken_recipient / L"GDIB" / L"items.gsv"), "reject partially readable source atomically");
+    Write(ias, Ias(7, 500001));
+    Rejected([&] { MigrateIagd(ias, broken_recipient); }, L"50 万件");
+    Check(fs::is_empty(broken_recipient / L"GDIB" / L"import"), "reject invalid sources atomically");
+}
+
+void TestRules(const fs::path& root) {
+    const auto app_data = root / L"rules";
+    fs::create_directory(app_data);
+    const auto source = root / L"规则.json";
+    const auto live = app_data / L"GDIB" / L"filter_rules.json";
+    const auto first_json = u8R"({"schemaVersion":1,"enabled":true,"nextRuleId":2,"activeProfileId":"default",
+        "profiles":[{"id":"default","name":"测试规则","fallback":"vanilla","precisionRules":[],"generalRules":[
+            {"id":1,"enabled":true,"action":{"visibility":"hide","future_setting":"原样保留"}}]}]})";
+    Write(source, AsBytes(first_json));
+    const auto unexpected = [](bool) -> bool { throw std::runtime_error("unexpected import prompt"); };
+    Check(ImportFilterRules(source, app_data, [](bool) { return false; }) == RuleImportResult::cancelled &&
+          !fs::exists(live.parent_path()), "cancelling first import creates nothing");
+    Check(ImportFilterRules(source, app_data, [](bool replace) { return !replace; }) == RuleImportResult::imported,
+          "first import asks for confirmation without an overwrite warning");
+    Check(ImportFilterRules(live, app_data, unexpected) == RuleImportResult::unchanged,
+          "importing the active file reports no change without prompting");
+    Rejected([&] { ExportFilterRules(live, app_data); }, L"不能覆盖");
+    Check(ReadFile(live, 65536) == AsBytes(first_json), "import complete rule configuration without rewriting it");
+    const auto exported = root / L"导出规则.json";
+    ExportFilterRules(exported, app_data);
+    Check(ReadFile(exported, 65536) == AsBytes(first_json), "export all rules and profiles");
+
+    auto next_json = std::string(first_json);
+    next_json.replace(next_json.find("\"enabled\":true"), 14, "\"enabled\":false");
+    Write(source, AsBytes(next_json));
+    bool warned = false;
+    const auto cancelled = ImportFilterRules(source, app_data, [&](bool replace) {
+        warned = replace;
+        return false;
+    });
+    Check(warned && cancelled == RuleImportResult::cancelled && ReadFile(live, 65536) == AsBytes(first_json),
+          "cancelling the overwrite warning keeps every original rule");
+    Check(ImportFilterRules(source, app_data, [](bool replace) { return replace; }) == RuleImportResult::imported,
+          "replace rules only after explicit overwrite confirmation");
+    Check(ReadFile(live, 65536) == AsBytes(next_json), "overwrite the previous rule configuration");
+    Check(std::distance(fs::directory_iterator(live.parent_path()), fs::directory_iterator{}) == 1,
+          "rule replacement leaves no backup file behind");
+    Write(source, AsBytes(R"({"schemaVersion":1,"profiles":[{}]})"));
+    Rejected([&] { ImportFilterRules(source, app_data, unexpected); }, L"格式无效");
+    Check(ReadFile(live, 65536) == AsBytes(next_json), "reject malformed rule configuration before replacement");
+}
+
 void RunTests() {
+    Check(std::wstring_view(EditionLabel(Edition::gdib)) == L"盒子" &&
+          std::wstring_view(EditionName(Edition::gdib)) == L"GDIB", "keep the display name separate from the DLL name");
     const Sandbox sandbox;
     const auto app_data = sandbox.path / L"用户数据";
     const auto steamapps = sandbox.path / L"steamapps";
@@ -191,6 +478,43 @@ void RunTests() {
     Rejected([&] { DeployFiles(directory, sandbox.path / L"other-user", gdia); }, L"禁止降级");
     fs::remove(proxy);
     Rejected([&] { DeployFiles(directory, app_data, gdia); }, L"禁止降级");
+
+    TestMigration(sandbox.path);
+    TestRules(sandbox.path);
+
+    DeployFiles(directory, app_data, gdib);
+    const auto gdib_data = current.parent_path();
+    const auto gdib_save = gdib_data / L"items.gsv";
+    const auto gdib_rules = gdib_data / L"filter_rules.json";
+    Write(gdib_save, AsBytes("fictional GDIB inventory"));
+    Write(gdib_rules, AsBytes("fictional GDIB rules"));
+    fs::create_directories(gdib_data / L"steam" / L"00000");
+    Write(gdib_data / L"steam" / L"00000" / L"items.wal", AsBytes("fictional cloud backup"));
+    fs::create_directory(gdib_data / L"import");
+    const auto pending = gdib_data / L"import" / L"iagd.wal";
+    Write(pending, AsBytes("fictional import"));
+    const auto character = sandbox.path / L"My Games" / L"Grim Dawn" / L"save" / L"main" / L"_Test" / L"player.gdc";
+    fs::create_directories(character.parent_path());
+    Write(character, AsBytes("fictional character"));
+    const auto check_game = [&] {
+        Check(ReadFile(x64 / kGameExe, 512) == AsBytes("fictional game") &&
+              ReadFile(x64 / L"Game.dll", 512) == Module(0x12345678) &&
+              ReadFile(character, 512) == AsBytes("fictional character"), "preserve game and character save");
+    };
+    Check(UninstallGdib(directory, app_data, true) && fs::exists(pending), "uninstall retains pending imports");
+    check_game();
+    Check(!UninstallGdib(directory, app_data, true), "repeated uninstall reports no change");
+    Check(!fs::exists(proxy) && !fs::exists(current) && fs::exists(gdib_save) && fs::exists(gdib_rules) &&
+          fs::exists(gdib_data / L"steam" / L"00000" / L"items.wal"), "uninstall and retain local data");
+
+    DeployFiles(directory, app_data, gdib);
+    const auto foreign_proxy = Module(3, "third-party proxy");
+    Write(proxy, foreign_proxy);
+    Check(UninstallGdib(directory, app_data, false), "uninstall removes local data on request");
+    check_game();
+    Check(!UninstallGdib(directory, app_data, false), "no files remain to remove");
+    Check(!fs::exists(gdib_data) && ReadFile(proxy, 512) == foreign_proxy && fs::exists(legacy) && fs::exists(save),
+          "uninstall and delete only GDIB data, preserving foreign proxy and legacy GDIA");
 }
 }
 
@@ -200,11 +524,11 @@ int wmain(int argc, wchar_t** argv) {
             const auto package = ReadPackage(argv[2]);
             const auto game = ReadGame(argv[3]);
             Check(CompatibilityIssues(game, package).empty(), "package is incompatible with local game");
-            std::wcout << EditionName(package.edition) << L" v" << game.version << L" / Steam build "
+            std::wcout << EditionLabel(package.edition) << L" v" << game.version << L" / Steam build "
                        << game.steam_build.value_or(0) << L'\n';
         } else {
             RunTests();
-            std::cout << "GDIB Helper tests passed.\n";
+            std::cout << u8"盒子助手测试通过。\n";
         }
         return 0;
     } catch (const Error& error) {
