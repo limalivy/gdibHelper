@@ -62,6 +62,8 @@ void CheckRules(const Bytes& bytes) {
 }
 }
 
+void ValidateFilterRules(const Bytes& bytes) { CheckRules(bytes); }
+
 void ExportFilterRules(const fs::path& destination, const fs::path& local_app_data) {
     const OperationLock operation;
     const auto directory = GdibDirectory(local_app_data);

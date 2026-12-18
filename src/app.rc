@@ -7,7 +7,7 @@
 IDR_STEAM_PROPERTIES RCDATA "guide/steam-library-properties.png"
 IDR_STEAM_LAUNCH_OPTIONS RCDATA "guide/steam-launch-options.png"
 
-IDD_MAIN DIALOGEX 0, 0, 428, 288
+IDD_MAIN DIALOGEX 0, 0, 428, 311
 STYLE DS_SETFONT | DS_CENTER | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
 CAPTION "恐怖黎明装备盒子 · 管理助手"
 FONT 10, "Microsoft YaHei UI", 400, 0, 1
@@ -26,11 +26,13 @@ BEGIN
 
     LTEXT          "", IDC_STATUS, 14, 147, 400, 63
     DEFPUSHBUTTON  "安装 / 更新", IDC_INSTALL, 335, 218, 79, 19, WS_DISABLED
-    GROUPBOX       "存档和维护", -1, 14, 240, 400, 37
+    GROUPBOX       "存档和维护", -1, 14, 240, 400, 60
     PUSHBUTTON     "迁移 IAGD 存档…", IDC_MIGRATE, 22, 254, 102, 17
     PUSHBUTTON     "导出过滤规则…", IDC_EXPORT_RULES, 130, 254, 91, 17
     PUSHBUTTON     "导入过滤规则…", IDC_IMPORT_RULES, 227, 254, 91, 17
     PUSHBUTTON     "卸载盒子…", IDC_UNINSTALL, 324, 254, 82, 17, WS_DISABLED
+    PUSHBUTTON     "从 GrimTools 导入 BD…", IDC_BD_IMPORT, 22, 277, 130, 17
+    LTEXT          "输入 BD 链接或短码，生成精确过滤规则并管理已有规则", -1, 160, 280, 250, 11
 END
 
 IDD_STEAM_GUIDE DIALOGEX 0, 0, 480, 320
@@ -52,4 +54,31 @@ FONT 10, "Microsoft YaHei UI", 400, 0, 1
 BEGIN
     LTEXT          "当前系统不支持装备盒子。请使用 64 位 Windows。", IDC_SYSTEM_WARNING, 14, 14, 292, 30
     DEFPUSHBUTTON  "关闭", IDCANCEL, 234, 53, 72, 18
+END
+
+IDD_BD_IMPORT DIALOGEX 0, 0, 560, 300
+STYLE DS_SETFONT | DS_CENTER | WS_CAPTION | WS_SYSMENU
+CAPTION "从 GrimTools 导入 BD 过滤规则"
+FONT 10, "Microsoft YaHei UI", 400, 0, 1
+BEGIN
+    LTEXT          "输入 GrimTools BD 链接（如 https://www.grimtools.com/calc/V9nQK7LZ）或短码（如 V9nQK7LZ）：", -1, 14, 8, 532, 11
+    EDITTEXT       IDC_BD_LINK, 14, 22, 410, 15, ES_AUTOHSCROLL | WS_TABSTOP
+    DEFPUSHBUTTON  "导入到盒子", IDOK, 432, 21, 114, 17
+    LTEXT          "备注（应用于本次导入的全部装备）：", -1, 14, 43, 180, 11
+    EDITTEXT       IDC_BD_REMARK, 198, 41, 348, 15, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT          "", IDC_BD_STATUS, 14, 60, 532, 21
+
+    GROUPBOX       "过滤器内精确过滤规则", -1, 10, 86, 540, 190
+    LTEXT          "装备名", -1, 18, 100, 40, 10
+    EDITTEXT       IDC_BD_FILTER_ITEM, 60, 98, 130, 14, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT          "词缀名", -1, 198, 100, 40, 10
+    EDITTEXT       IDC_BD_FILTER_AFFIX, 240, 98, 130, 14, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT          "备注", -1, 378, 100, 28, 10
+    COMBOBOX       IDC_BD_FILTER_REMARK, 408, 98, 130, 100, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    CONTROL        "", IDC_BD_LIST_HOST, "Static", SS_ETCHEDFRAME, 18, 118, 524, 130
+    PUSHBUTTON     "全选", IDC_BD_SELECT_ALL, 18, 254, 48, 17
+    PUSHBUTTON     "删除所选…", IDC_BD_DELETE, 72, 254, 80, 17, WS_DISABLED
+    LTEXT          "", IDC_BD_COUNT, 158, 258, 382, 11
+
+    PUSHBUTTON     "关闭", IDCANCEL, 476, 278, 70, 18
 END

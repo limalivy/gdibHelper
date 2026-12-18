@@ -90,4 +90,44 @@ enum class RuleImportResult { imported, unchanged, cancelled };
 RuleImportResult ImportFilterRules(const fs::path& source, const fs::path& local_app_data,
                                    const std::function<bool(bool replace)>& confirm);
 bool UninstallGdib(const fs::path& game_directory, const fs::path& local_app_data, bool keep_data);
+
+// ---- GrimTools BD 导入与过滤规则管理
+struct BuildEquipment {
+    std::string slot;    // 装备槽键，例如 head、ring1
+    std::string item;    // 底材 DBR，可为空（空条目会被忽略）
+    std::string prefix;  // 前缀 DBR，可为空
+    std::string suffix;  // 后缀 DBR，可为空
+};
+
+// 从完整链接或短码中提取 BD 短码；格式错误时抛出 Error。
+std::string GrimToolsIdFromInput(std::wstring_view input);
+// 解析 get_build_data.php 的响应，只保留带底材的装备条目。
+std::vector<BuildEquipment> ParseGrimToolsBuildData(const Bytes& data);
+// 通过系统代理设置访问 GrimTools 并下载指定 BD 的构建数据。
+Bytes FetchGrimToolsBuildData(const std::string& id);
+
+void ValidateFilterRules(const Bytes& bytes);
+
+struct PrecisionRuleView {
+    std::size_t index = 0;  // 当前方案 precisionRules 中的顺序下标
+    std::string baseName;   // UTF-8，装备名
+    std::string affixes;    // UTF-8，词缀要求摘要
+    std::string remark;     // UTF-8，备注
+};
+
+struct BdImportSummary {
+    std::size_t equipment = 0;
+    std::size_t added = 0;
+    std::size_t duplicates = 0;
+};
+
+// 读取 GDIB 图鉴缓存并生成精确规则，追加到当前生效方案。
+BdImportSummary ImportGrimToolsRules(const fs::path& local_app_data,
+                                     const std::vector<BuildEquipment>& equipment,
+                                     const std::string& remark);
+// 读取当前生效方案里的全部精确规则，供导入工具窗口展示和筛选。
+std::vector<PrecisionRuleView> LoadPrecisionRuleViews(const fs::path& local_app_data);
+// 按 precisionRules 下标批量删除精确规则；下标必须属于当前方案。
+std::size_t DeletePrecisionRules(const fs::path& local_app_data,
+                                 const std::vector<std::size_t>& indexes);
 }

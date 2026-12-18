@@ -1,4 +1,5 @@
 #include "helper.h"
+#include "bd_dialog.h"
 #include "resource.h"
 #include "steam_guide.h"
 
@@ -408,6 +409,9 @@ INT_PTR CALLBACK DialogProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
             case IDC_IMPORT_RULES:
                 ImportRules(window);
                 return TRUE;
+            case IDC_BD_IMPORT:
+                ShowGrimToolsImport(window);
+                return TRUE;
             case IDC_UNINSTALL:
                 Uninstall(window, *state);
                 return TRUE;
@@ -457,7 +461,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         MessageBoxW(nullptr, L"无法初始化 Windows 界面。", kTitle, MB_OK | MB_ICONERROR);
         return 1;
     }
-    const INITCOMMONCONTROLSEX controls{sizeof(INITCOMMONCONTROLSEX), ICC_STANDARD_CLASSES};
+    const INITCOMMONCONTROLSEX controls{sizeof(INITCOMMONCONTROLSEX),
+                                        ICC_STANDARD_CLASSES | ICC_LISTVIEW_CLASSES};
     InitCommonControlsEx(&controls);
     State state;
     int count = 0;

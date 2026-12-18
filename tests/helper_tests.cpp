@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <objbase.h>
 #include <miniz.h>
+#include <nlohmann/json.hpp>
 #include <winsqlite/winsqlite3.h>
 
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include <iterator>
 #include <memory>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 using namespace helper;
@@ -373,6 +375,278 @@ void TestRules(const fs::path& root) {
     Check(ReadFile(live, 65536) == AsBytes(next_json), "reject malformed rule configuration before replacement");
 }
 
+void SqliteExec(sqlite3* db, const char* sql) {
+    char* error = nullptr;
+    if (sqlite3_exec(db, sql, nullptr, nullptr, &error) != SQLITE_OK) {
+        const std::string message = error ? error : "sqlite error";
+        sqlite3_free(error);
+        throw std::runtime_error(message);
+    }
+}
+
+void InsertCodexEntry(sqlite3* db, const char* path, int kind, const char* family, const char* name) {
+    sqlite3_stmt* statement = nullptr;
+    Check(sqlite3_prepare_v2(db, "INSERT INTO entry(path,kind,family,name) VALUES(?,?,?,?)", -1, &statement,
+                             nullptr) == SQLITE_OK,
+          "prepare codex fixture");
+    sqlite3_bind_text(statement, 1, path, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(statement, 2, kind);
+    sqlite3_bind_text(statement, 3, family, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(statement, 4, name, -1, SQLITE_TRANSIENT);
+    const bool inserted = sqlite3_step(statement) == SQLITE_DONE;
+    sqlite3_finalize(statement);
+    Check(inserted, "insert codex fixture entry");
+}
+
+void CreateCodex(const fs::path& path) {
+    sqlite3* db = nullptr;
+    const auto utf8 = path.u8string();
+    Check(sqlite3_open_v2(utf8.c_str(), &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_OK,
+          "create codex fixture database");
+    try {
+        SqliteExec(db, "CREATE TABLE entry(path TEXT PRIMARY KEY, kind INTEGER NOT NULL, family TEXT NOT NULL, "
+                       "name TEXT NOT NULL)");
+        InsertCodexEntry(db, "records/items/test/helmet.dbr", 0, "family-helmet", "测试头盔");
+        InsertCodexEntry(db, "records/items/test/ring.dbr", 0, "family-ring", "测试戒指");
+        InsertCodexEntry(db, "records/items/test/charm.dbr", 0, "family-charm", "测试护符");
+        InsertCodexEntry(db, "records/items/lootaffixes/prefix/test_p_a.dbr", 1, "prefix-family", "测试前缀");
+        InsertCodexEntry(db, "records/items/lootaffixes/prefix/test_p_b.dbr", 1, "prefix-family", "测试前缀");
+        InsertCodexEntry(db, "records/items/lootaffixes/prefix/test_p_c.dbr", 1, "prefix-family", "测试前缀");
+        InsertCodexEntry(db, "records/items/lootaffixes/suffix/test_s_a.dbr", 2, "suffix-family", "测试后缀");
+        InsertCodexEntry(db, "records/items/lootaffixes/suffix/test_s_b.dbr", 2, "suffix-family", "测试后缀");
+        InsertCodexEntry(db, "records/items/awakened/gearaccessories/necklaces/a001_necklace.dbr", 0,
+                         "family-awakened-a001", "觉醒项链");
+        InsertCodexEntry(db, "records/items/upgraded/gearaccessories/necklaces/a001_necklace.dbr", 0,
+                         "family-awakened-a001", "觉醒项链");
+        InsertCodexEntry(db, "records/items/awakened/gearaccessories/rings/a002_ring.dbr", 0,
+                         "family-awakened-a002", "觉醒戒指");
+        InsertCodexEntry(db, "records/items/gearaccessories/rings/a002_ring.dbr", 0, "family-awakened-a002",
+                         "觉醒戒指");
+    } catch (...) {
+        sqlite3_close(db);
+        throw;
+    }
+    sqlite3_close(db);
+}
+
+void TestGrimTools(const fs::path& root) {
+    const auto app_data = root / L"bd-import";
+    const auto gdib = app_data / L"GDIB";
+    fs::create_directory(app_data);
+    fs::create_directory(gdib);
+    CreateCodex(gdib / L"codex.db");
+    const auto rules_path = gdib / L"filter_rules.json";
+    const auto initial_rules = u8R"({
+  "schemaVersion": 1,
+  "enabled": true,
+  "activeProfileId": "main",
+  "nextRuleId": 10,
+  "profiles": [
+    {
+      "id": "main",
+      "name": "主方案",
+      "fallback": "hide",
+      "precisionRules": [
+        {"id":5,"name":"已有备注","enabled":true,"baseName":"旧装备",
+         "primaryBaseRecord":"records/items/test/old.dbr","allTiers":false,
+         "targetBaseRecords":["records/items/test/old.dbr"],"conditions":[],
+         "action":{"visibility":"hide","beam":"keep","minimap":"keep","sound":"keep"},"future":"keep"}
+      ],
+      "generalRules": [
+        {"id":9,"name":"","enabled":true,"qualityMask":1,
+         "action":{"visibility":"show","beam":"keep","minimap":"keep","sound":"keep"},"future_general":42}
+      ]
+    },
+    {"id":"other","name":"其它","fallback":"vanilla","precisionRules":[],"generalRules":[]}
+  ]
+})";
+    Write(rules_path, AsBytes(initial_rules));
+
+    Check(GrimToolsIdFromInput(L"https://www.grimtools.com/calc/V9nQK7LZ") == "V9nQK7LZ", "parse full GT link");
+    Check(GrimToolsIdFromInput(L"V9nQK7LZ") == "V9nQK7LZ", "parse short GT code");
+    Check(GrimToolsIdFromInput(L"  http://grimtools.com/calc/2ga4B7KZ/?x=1  ") == "2ga4B7KZ",
+          "parse GT link with query");
+    Check(GrimToolsIdFromInput(L"www.grimtools.com/calc/V9nQK7LZ/") == "V9nQK7LZ",
+          "parse GT link without scheme");
+    Rejected([&] { (void)GrimToolsIdFromInput(L"https://example.com/calc/V9nQK7LZ"); }, L"GrimTools");
+    Rejected([&] { (void)GrimToolsIdFromInput(L"https://www.grimtools.com/calc/"); }, L"短码");
+    Rejected([&] { (void)GrimToolsIdFromInput(L"V9nQK-7LZ"); }, L"字母和数字");
+    Rejected([&] { (void)GrimToolsIdFromInput(L"  "); }, L"请输入");
+
+    const auto build_json = u8R"({
+  "data": {
+    "equipment": {
+      "head": {"item": "records/items/test/helmet.dbr",
+               "prefix": "records/items/lootaffixes/prefix/test_p_b.dbr",
+               "suffix": "records/items/lootaffixes/suffix/test_s_a.dbr"},
+      "ring1": {"item": "records/items/test/ring.dbr",
+                "prefix": "records/items/lootaffixes/prefix/test_p_a.dbr"},
+      "ring2": {"item": "records/items/test/ring.dbr",
+                "prefix": "records/items/lootaffixes/prefix/test_p_a.dbr"},
+      "amulet": {"item": "records/items/test/charm.dbr"},
+      "weapon1Alt": {"item": "records/items/test/charm.dbr",
+                     "prefix": "records/items/lootaffixes/prefix/test_p_a.dbr"},
+      "weapon2": {"component": "records/items/materia/test.dbr"}
+    }
+  }
+})";
+    const auto equipment = ParseGrimToolsBuildData(AsBytes(build_json));
+    Check(equipment.size() == 5, "parse equipment slots and skip empty items");
+    Check(equipment.front().slot == "weapon1Alt" && equipment[1].slot == "head",
+          "parse equipment in stable slot order");
+    Rejected([&] { (void)ParseGrimToolsBuildData(AsBytes("not json")); }, L"JSON");
+    Rejected([&] { (void)ParseGrimToolsBuildData(AsBytes(R"({"data":{}})")); }, L"equipment");
+
+    const auto first = ImportGrimToolsRules(app_data, equipment, "测试备注");
+    Check(first.equipment == 5 && first.added == 5 && first.duplicates == 1,
+          "import one base-only rule and split prefix/suffix rules");
+    const auto imported_bytes = ReadFile(rules_path, 1024 * 1024);
+    const auto parsed = nlohmann::json::parse(imported_bytes);
+    Check(parsed.at("enabled").get<bool>() && parsed.at("nextRuleId").get<std::uint64_t>() == 15,
+          "preserve global flags and advance rule ids");
+    const auto& main_profile = parsed.at("profiles").at(0);
+    Check(main_profile.at("precisionRules").size() == 6 &&
+          main_profile.at("generalRules").at(0).at("future_general") == 42 &&
+          main_profile.at("precisionRules").at(0).at("future") == "keep" &&
+          parsed.at("profiles").at(1).at("precisionRules").empty(),
+          "preserve other rules, profiles and unknown fields");
+    const auto& rules = main_profile.at("precisionRules");
+    const nlohmann::json* helmet_prefix = nullptr;
+    const nlohmann::json* helmet_suffix = nullptr;
+    const nlohmann::json* charm_only = nullptr;
+    const nlohmann::json* charm_prefix = nullptr;
+    for (const auto& rule : rules) {
+        if (rule.at("name") != "测试备注") continue;
+        const auto base = rule.at("baseName").get<std::string>();
+        const auto& conditions = rule.at("conditions");
+        if (base == "测试头盔" && conditions.size() == 1 &&
+            conditions.at(0).at("affixSlot") == "prefix") {
+            helmet_prefix = &rule;
+        }
+        if (base == "测试头盔" && conditions.size() == 1 &&
+            conditions.at(0).at("affixSlot") == "suffix") {
+            helmet_suffix = &rule;
+        }
+        if (base == "测试护符" && conditions.empty()) charm_only = &rule;
+        if (base == "测试护符" && conditions.size() == 1) charm_prefix = &rule;
+    }
+    Check(helmet_prefix && helmet_suffix && charm_only && charm_prefix,
+          "generate prefix-only, suffix-only and base-only precise rules");
+    Check(helmet_prefix->at("primaryBaseRecord") == "records/items/test/helmet.dbr" &&
+          helmet_prefix->at("allTiers") == false &&
+          helmet_prefix->at("action").at("visibility") == "show",
+          "generate complete precise rule fields");
+    Check(helmet_prefix->at("conditions").at(0).at("affixName") == "测试前缀" &&
+          helmet_prefix->at("conditions").at(0).at("allTiers") == true &&
+          helmet_prefix->at("conditions").at(0).at("affixPaths").size() == 3 &&
+          helmet_suffix->at("conditions").at(0).at("affixName") == "测试后缀" &&
+          helmet_suffix->at("conditions").at(0).at("affixPaths").size() == 2,
+          "expand every affix tier from the codex");
+    Check(charm_only->at("conditions").empty() &&
+          charm_prefix->at("conditions").at(0).at("affixSlot") == "prefix",
+          "base-only items do not get affix conditions");
+
+    const auto views = LoadPrecisionRuleViews(app_data);
+    Check(views.size() == 6, "list every precision rule in the active profile");
+    bool saw_helmet_prefix = false, saw_charm_only = false, saw_existing = false;
+    for (const auto& view : views) {
+        if (view.baseName == "测试头盔" && view.affixes == u8"前缀：测试前缀" &&
+            view.remark == u8"测试备注") {
+            saw_helmet_prefix = true;
+        }
+        if (view.baseName == "测试护符" && view.affixes == u8"无词缀要求" &&
+            view.remark == u8"测试备注") {
+            saw_charm_only = true;
+        }
+        if (view.baseName == "旧装备" && view.affixes == u8"无词缀要求" &&
+            view.remark == u8"已有备注") {
+            saw_existing = true;
+        }
+    }
+    Check(saw_helmet_prefix && saw_charm_only && saw_existing,
+          "show equipment name, required affixes and remark for all rules");
+
+    const auto repeated = ImportGrimToolsRules(app_data, equipment, "测试备注");
+    Check(repeated.added == 0 && repeated.duplicates == 6 &&
+          ReadFile(rules_path, 1024 * 1024) == imported_bytes,
+          "skip exact duplicate rules and leave the file unchanged");
+
+    std::vector<std::size_t> to_delete;
+    for (std::size_t index = 0; index < rules.size(); ++index) {
+        const auto& rule = rules.at(index);
+        if (rule.at("name") == "测试备注" && rule.at("baseName") == "测试头盔") {
+            to_delete.push_back(index);
+        }
+    }
+    Check(to_delete.size() == 2, "locate helmet rules for deletion");
+    Check(DeletePrecisionRules(app_data, to_delete) == 2, "delete selected precision rules in bulk");
+    const auto after_delete = nlohmann::json::parse(ReadFile(rules_path, 1024 * 1024));
+    Check(after_delete.at("profiles").at(0).at("precisionRules").size() == 4 &&
+          after_delete.at("nextRuleId") == 15,
+          "delete only selected rules without renumbering ids");
+    Rejected([&] { (void)DeletePrecisionRules(app_data, {999}); }, L"不存在");
+
+    const auto fresh = root / L"bd-fresh";
+    fs::create_directories(fresh / L"GDIB");
+    fs::copy_file(gdib / L"codex.db", fresh / L"GDIB" / L"codex.db");
+    Check(LoadPrecisionRuleViews(fresh).empty(), "missing rule file is empty before first import");
+    const std::vector<BuildEquipment> simple{{"head", "records/items/test/helmet.dbr", "", ""}};
+    const auto created = ImportGrimToolsRules(fresh, simple, "新备注");
+    Check(created.added == 1, "first import creates a default rule configuration");
+    const auto fresh_json = nlohmann::json::parse(ReadFile(fresh / L"GDIB" / L"filter_rules.json", 1024 * 1024));
+    Check(fresh_json.at("schemaVersion") == 1 && fresh_json.at("activeProfileId") == "default" &&
+          fresh_json.at("profiles").at(0).at("precisionRules").size() == 1 &&
+          fresh_json.at("profiles").at(0).at("precisionRules").at(0).at("id") == 1,
+          "create the default profile for the first import");
+    fs::remove(fresh / L"GDIB" / L"codex.db");
+    Rejected([&] { (void)ImportGrimToolsRules(fresh, simple, "新备注"); }, L"codex.db");
+    Rejected([&] { (void)ImportGrimToolsRules(fresh, {{"head", "", "", ""}}, "新备注"); }, L"没有可导入");
+    Rejected([&] { (void)ImportGrimToolsRules(fresh, {{"head", "records/items/test/helmet.dbr", "", ""}}, "新备注"); },
+             L"codex.db");
+
+    const auto awakened_app = root / L"bd-awakened";
+    fs::create_directories(awakened_app / L"GDIB");
+    fs::copy_file(gdib / L"codex.db", awakened_app / L"GDIB" / L"codex.db");
+    const auto awakened_json = u8R"({
+  "data": {"equipment": {
+    "amulet": {"item": "records/items/awakened/gearaccessories/necklaces/a001_necklace.dbr"},
+    "ring1": {"item": "records/items/awakened/gearaccessories/rings/a002_ring.dbr"}
+  }}
+})";
+    const auto awakened_items = ParseGrimToolsBuildData(AsBytes(awakened_json));
+    const auto awakened_summary = ImportGrimToolsRules(awakened_app, awakened_items, "觉醒导入");
+    Check(awakened_summary.equipment == 2 && awakened_summary.added == 4 && awakened_summary.duplicates == 0,
+          "add original blue rules for awakened equipment");
+    const auto awakened_path = awakened_app / L"GDIB" / L"filter_rules.json";
+    const auto awakened_parsed = nlohmann::json::parse(ReadFile(awakened_path, 1024 * 1024));
+    const auto& awakened_rules = awakened_parsed.at("profiles").at(0).at("precisionRules");
+    Check(awakened_rules.size() == 4, "awakened import creates two rules per item");
+    bool awake_a001 = false, upgraded_a001 = false, awake_a002 = false, base_a002 = false;
+    for (const auto& rule : awakened_rules) {
+        Check(rule.at("name") == u8"觉醒导入" && rule.at("conditions").empty(),
+              "awakened rules are base-only");
+        const auto base = rule.at("primaryBaseRecord").get<std::string>();
+        awake_a001 = awake_a001 || base == "records/items/awakened/gearaccessories/necklaces/a001_necklace.dbr";
+        upgraded_a001 =
+            upgraded_a001 || base == "records/items/upgraded/gearaccessories/necklaces/a001_necklace.dbr";
+        awake_a002 = awake_a002 || base == "records/items/awakened/gearaccessories/rings/a002_ring.dbr";
+        base_a002 = base_a002 || base == "records/items/gearaccessories/rings/a002_ring.dbr";
+    }
+    Check(awake_a001 && upgraded_a001 && awake_a002 && base_a002,
+          "resolve upgraded or base original for awakened items");
+    const auto awakened_views = LoadPrecisionRuleViews(awakened_app);
+    Check(awakened_views.size() == 4, "list awakened and original rules");
+    const auto awakened_repeat = ImportGrimToolsRules(awakened_app, awakened_items, "觉醒导入");
+    Check(awakened_repeat.added == 0 && awakened_repeat.duplicates == 4,
+          "skip awakened and original duplicates");
+    const std::vector<BuildEquipment> mixed{
+        {"amulet", "records/items/awakened/gearaccessories/necklaces/a001_necklace.dbr", "", ""},
+        {"ring2", "records/items/upgraded/gearaccessories/necklaces/a001_necklace.dbr", "", ""}};
+    const auto mixed_summary = ImportGrimToolsRules(awakened_app, mixed, "混合");
+    Check(mixed_summary.added == 2 && mixed_summary.duplicates == 1,
+          "deduplicate original blue rule when it is also equipped");
+}
+
 void RunTests() {
     Check(std::wstring_view(EditionLabel(Edition::gdib)) == L"盒子" &&
           std::wstring_view(EditionName(Edition::gdib)) == L"GDIB", "keep the display name separate from the DLL name");
@@ -481,6 +755,7 @@ void RunTests() {
 
     TestMigration(sandbox.path);
     TestRules(sandbox.path);
+    TestGrimTools(sandbox.path);
 
     DeployFiles(directory, app_data, gdib);
     const auto gdib_data = current.parent_path();
