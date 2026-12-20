@@ -1,4 +1,4 @@
-name: 构建并打包 GDIB Helper
+name: 构建并打包盒子助手
 
 on:
   push:
@@ -34,7 +34,7 @@ jobs:
         run: |
           cpack --config build/CPackConfig.cmake -C Release -B out
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $helperPackages = @(Get-ChildItem -LiteralPath 'out' -File -Filter 'GDIBHelper-v*-windows-x64.zip')
+          $helperPackages = @(Get-ChildItem -LiteralPath 'out' -File -Filter '盒子助手-v*-windows-x64.zip')
           if ($helperPackages.Count -ne 1) { throw '预期恰好生成一个安装工具 ZIP。' }
           "path=$($helperPackages[0].FullName)" >> $env:GITHUB_OUTPUT
 
@@ -51,8 +51,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           HELPER_PACKAGE: ${{ steps.package.outputs.path }}
         run: |
-          $helperExpected = "GDIBHelper-$($env:GITHUB_REF_NAME)-windows-x64.zip"
+          $helperExpected = "盒子助手-$($env:GITHUB_REF_NAME)-windows-x64.zip"
           if ((Split-Path -Leaf $env:HELPER_PACKAGE) -cne $helperExpected) {
               throw '发布标签必须与 CMakeLists.txt 的工程版本一致。'
           }
-          gh release create $env:GITHUB_REF_NAME $env:HELPER_PACKAGE --verify-tag --generate-notes --title "GDIB Helper $env:GITHUB_REF_NAME"
+          gh release create $env:GITHUB_REF_NAME $env:HELPER_PACKAGE --verify-tag --generate-notes --title "盒子助手 $env:GITHUB_REF_NAME"
