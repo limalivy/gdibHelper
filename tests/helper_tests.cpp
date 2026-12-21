@@ -214,13 +214,16 @@ void TestMigration(const fs::path& root) {
     Check(FindIagdSources(root, app_data).database == database, "respect IAGD's local app data override");
     Check(fs::is_regular_file(source.wstring() + L"-wal"), "IAGD fixture uses SQLite WAL");
     const auto source_bytes = ReadFile(source, 65536);
-    const auto pending = gdib / L"import" / L"iagd.wal";
+    // Windows 临时目录可能使用短路径或不同大小写。按实际目录核对迁移返回的规范路径。
+    const auto pending = fs::canonical(gdib) / L"import" / L"iagd.wal";
     {
         const Handle blocked(CreateFileW(wal.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
         Check(blocked.valid(), "lock active WAL against any access");
         const auto result = MigrateIagd(source, app_data);
-        Check(result.normal == 1 && result.hardcore == 2 && result.empty_stacks == 1 &&
-              result.pending == pending && result.history_saved, "preserve modes and split a stack of two");
+        Check(result.normal == 1 && result.hardcore == 2 && result.empty_stacks == 1,
+              "preserve modes and split a stack of two");
+        Check(result.pending == pending, "stage the migration at the expected inbox path");
+        Check(result.history_saved, "save migration history");
         Check(FindIagdSources(app_data, app_data).previous.empty(), "do not offer a database twice");
     }
     Check(ReadFile(main, 65536) == original_main && ReadFile(source, 65536) == source_bytes &&
