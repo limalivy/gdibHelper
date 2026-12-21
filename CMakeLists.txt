@@ -17,7 +17,12 @@ FetchContent_Declare(json
     URL https://github.com/nlohmann/json/releases/download/v3.12.0/json.tar.xz
     URL_HASH SHA256=42f6e95cad6ec532fd372391373363b62a14af6d771056dbfc86160e6dfff7aa
     SOURCE_SUBDIR unused)
-FetchContent_MakeAvailable(miniz json)
+FetchContent_Declare(webview2
+    URL https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/1.0.3179.45/microsoft.web.webview2.1.0.3179.45.nupkg
+    DOWNLOAD_NAME webview2.zip
+    URL_HASH SHA256=70bd381c5d67f97a6a80294001cde125ab5b24b6d36098ad901d8e15efd752d0
+    SOURCE_SUBDIR unused)
+FetchContent_MakeAvailable(miniz json webview2)
 
 add_library(miniz STATIC "${miniz_SOURCE_DIR}/miniz.c")
 target_include_directories(miniz SYSTEM PUBLIC "${miniz_SOURCE_DIR}")
@@ -31,8 +36,10 @@ target_compile_definitions(helper PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NO
 target_compile_options(helper PUBLIC $<$<COMPILE_LANGUAGE:CXX>:/W4 /utf-8 /permissive->)
 target_link_libraries(helper PRIVATE miniz advapi32 bcrypt ole32 shell32 uuid winsqlite3 wininet)
 
-add_executable(GDIBHelper WIN32 src/main.cpp src/bd_dialog.cpp src/steam_guide.cpp src/app.rc)
-target_link_libraries(GDIBHelper PRIVATE helper comctl32 gdiplus ole32 shell32 shlwapi uuid)
+add_executable(GDIBHelper WIN32 src/main.cpp src/bd_dialog.cpp src/bd_browser.cpp src/steam_guide.cpp src/app.rc)
+target_include_directories(GDIBHelper SYSTEM PRIVATE "${webview2_SOURCE_DIR}/build/native/include")
+target_link_libraries(GDIBHelper PRIVATE helper comctl32 gdiplus ole32 shell32 shlwapi uuid version
+    "${webview2_SOURCE_DIR}/build/native/x86/WebView2LoaderStatic.lib")
 target_link_options(GDIBHelper PRIVATE /MANIFEST:NO)
 
 include(CTest)
@@ -40,6 +47,12 @@ if(BUILD_TESTING)
     add_executable(helper_tests tests/helper_tests.cpp)
     target_include_directories(helper_tests SYSTEM PRIVATE "${json_SOURCE_DIR}/include")
     target_link_libraries(helper_tests PRIVATE helper miniz ole32 winsqlite3)
+    set(GDIB_SOURCE_DIR "" CACHE PATH "可选的配套 GDIB 源码根目录，用于过滤规则互操作测试")
+    if(GDIB_SOURCE_DIR)
+        target_sources(helper_tests PRIVATE "${GDIB_SOURCE_DIR}/src/core/filter_model.cpp")
+        target_include_directories(helper_tests PRIVATE "${GDIB_SOURCE_DIR}/src")
+        target_compile_definitions(helper_tests PRIVATE GDIB_INTEROP_TEST)
+    endif()
     add_test(NAME helper_tests COMMAND helper_tests)
 endif()
 
@@ -47,6 +60,8 @@ install(PROGRAMS "$<TARGET_FILE:GDIBHelper>" DESTINATION . RENAME "盒子助手.
 install(FILES README.md LICENSE DESTINATION .)
 install(FILES "${miniz_SOURCE_DIR}/LICENSE" DESTINATION licenses RENAME miniz.txt)
 install(FILES "${json_SOURCE_DIR}/LICENSE.MIT" DESTINATION licenses RENAME nlohmann-json.txt)
+install(FILES "${webview2_SOURCE_DIR}/LICENSE.txt" DESTINATION licenses RENAME webview2.txt)
+install(FILES "${webview2_SOURCE_DIR}/NOTICE.txt" DESTINATION licenses RENAME webview2-notice.txt)
 
 # 显式使用 UTF-8 写入中文文件名，避免默认 ZIP 生成器使用构建机的本地代码页。
 set(CPACK_GENERATOR External)

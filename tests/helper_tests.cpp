@@ -1,4 +1,7 @@
 #include "file_ops.h"
+#ifdef GDIB_INTEROP_TEST
+#include "core/filter_model.h"
+#endif
 
 #include <windows.h>
 #include <objbase.h>
@@ -404,8 +407,10 @@ void CreateCodex(const fs::path& path) {
     Check(sqlite3_open_v2(utf8.c_str(), &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_OK,
           "create codex fixture database");
     try {
-        SqliteExec(db, "CREATE TABLE entry(path TEXT PRIMARY KEY, kind INTEGER NOT NULL, family TEXT NOT NULL, "
-                       "name TEXT NOT NULL)");
+        SqliteExec(db, "CREATE TABLE meta(version INTEGER,stamp TEXT); INSERT INTO meta VALUES(11,'|ZH|synthetic|');"
+                       "CREATE TABLE entry(path TEXT PRIMARY KEY, kind INTEGER NOT NULL, family TEXT NOT NULL, "
+                       "name TEXT NOT NULL,style TEXT DEFAULT '',slot TEXT DEFAULT '',grade INTEGER DEFAULT 2,"
+                       "lv INTEGER DEFAULT 0,itemLv INTEGER DEFAULT 0)");
         InsertCodexEntry(db, "records/items/test/helmet.dbr", 0, "family-helmet", "测试头盔");
         InsertCodexEntry(db, "records/items/test/ring.dbr", 0, "family-ring", "测试戒指");
         InsertCodexEntry(db, "records/items/test/charm.dbr", 0, "family-charm", "测试护符");
@@ -414,6 +419,8 @@ void CreateCodex(const fs::path& path) {
         InsertCodexEntry(db, "records/items/lootaffixes/prefix/test_p_c.dbr", 1, "prefix-family", "测试前缀");
         InsertCodexEntry(db, "records/items/lootaffixes/suffix/test_s_a.dbr", 2, "suffix-family", "测试后缀");
         InsertCodexEntry(db, "records/items/lootaffixes/suffix/test_s_b.dbr", 2, "suffix-family", "测试后缀");
+        InsertCodexEntry(db, "records/items/lootaffixes/ascended/test_a.dbr", 5, "ascended-family", "测试飞升");
+        InsertCodexEntry(db, "records/items/lootaffixes/ascended/test_b.dbr", 5, "ascended-family", "测试飞升");
         InsertCodexEntry(db, "records/items/awakened/gearaccessories/necklaces/a001_necklace.dbr", 0,
                          "family-awakened-a001", "觉醒项链");
         InsertCodexEntry(db, "records/items/upgraded/gearaccessories/necklaces/a001_necklace.dbr", 0,
@@ -422,11 +429,29 @@ void CreateCodex(const fs::path& path) {
                          "family-awakened-a002", "觉醒戒指");
         InsertCodexEntry(db, "records/items/gearaccessories/rings/a002_ring.dbr", 0, "family-awakened-a002",
                          "觉醒戒指");
+        SqliteExec(db, "UPDATE entry SET grade=3 WHERE path LIKE '%a00%';"
+                       "UPDATE entry SET grade=4 WHERE path LIKE '%/awakened/%';"
+                       "UPDATE entry SET lv=84 WHERE path LIKE '%test_p_a.dbr';"
+                       "UPDATE entry SET lv=94 WHERE path LIKE '%test_p_b.dbr';");
     } catch (...) {
         sqlite3_close(db);
         throw;
     }
     sqlite3_close(db);
+}
+
+BdImportSummary ImportGrimToolsRules(const fs::path& root, const std::vector<BuildEquipment>& items,
+                                     const std::string& remark) {
+    nlohmann::json equipment = nlohmann::json::object();
+    for (const auto& item : items) {
+        equipment[item.slot] = {{"item", item.item}, {"prefix", item.prefix}, {"suffix", item.suffix},
+                                {"ascendedAffix", item.ascendedAffix}};
+    }
+    nlohmann::json data = {{"data", {{"equipment", equipment}}}};
+    const auto plan = PrepareGrimToolsImport(root, LoadPrecisionRules(root), remark,
+                                             [&] { return AsBytes(data.dump()); });
+    ApplyGrimToolsImport(root, plan);
+    return plan.summary;
 }
 
 void TestGrimTools(const fs::path& root) {
@@ -546,7 +571,8 @@ void TestGrimTools(const fs::path& root) {
           charm_prefix->at("conditions").at(0).at("affixSlot") == "prefix",
           "base-only items do not get affix conditions");
 
-    const auto views = LoadPrecisionRuleViews(app_data);
+    const auto list = LoadPrecisionRules(app_data);
+    const auto& views = list.rules;
     Check(views.size() == 6, "list every precision rule in the active profile");
     bool saw_helmet_prefix = false, saw_charm_only = false, saw_existing = false;
     for (const auto& view : views) {
@@ -571,25 +597,25 @@ void TestGrimTools(const fs::path& root) {
           ReadFile(rules_path, 1024 * 1024) == imported_bytes,
           "skip exact duplicate rules and leave the file unchanged");
 
-    std::vector<std::size_t> to_delete;
+    std::vector<std::uint64_t> to_delete;
     for (std::size_t index = 0; index < rules.size(); ++index) {
         const auto& rule = rules.at(index);
         if (rule.at("name") == "测试备注" && rule.at("baseName") == "测试头盔") {
-            to_delete.push_back(index);
+            to_delete.push_back(rule.at("id").get<std::uint64_t>());
         }
     }
     Check(to_delete.size() == 2, "locate helmet rules for deletion");
-    Check(DeletePrecisionRules(app_data, to_delete) == 2, "delete selected precision rules in bulk");
+    Check(DeletePrecisionRules(app_data, list, to_delete) == 2, "delete selected precision rules in bulk");
     const auto after_delete = nlohmann::json::parse(ReadFile(rules_path, 1024 * 1024));
     Check(after_delete.at("profiles").at(0).at("precisionRules").size() == 4 &&
           after_delete.at("nextRuleId") == 15,
           "delete only selected rules without renumbering ids");
-    Rejected([&] { (void)DeletePrecisionRules(app_data, {999}); }, L"不存在");
+    Rejected([&] { (void)DeletePrecisionRules(app_data, LoadPrecisionRules(app_data), {999}); }, L"不存在");
 
     const auto fresh = root / L"bd-fresh";
     fs::create_directories(fresh / L"GDIB");
     fs::copy_file(gdib / L"codex.db", fresh / L"GDIB" / L"codex.db");
-    Check(LoadPrecisionRuleViews(fresh).empty(), "missing rule file is empty before first import");
+    Check(LoadPrecisionRules(fresh).rules.empty(), "missing rule file is empty before first import");
     const std::vector<BuildEquipment> simple{{"head", "records/items/test/helmet.dbr", "", ""}};
     const auto created = ImportGrimToolsRules(fresh, simple, "新备注");
     Check(created.added == 1, "first import creates a default rule configuration");
@@ -600,7 +626,7 @@ void TestGrimTools(const fs::path& root) {
           "create the default profile for the first import");
     fs::remove(fresh / L"GDIB" / L"codex.db");
     Rejected([&] { (void)ImportGrimToolsRules(fresh, simple, "新备注"); }, L"codex.db");
-    Rejected([&] { (void)ImportGrimToolsRules(fresh, {{"head", "", "", ""}}, "新备注"); }, L"没有可导入");
+    Rejected([&] { (void)ImportGrimToolsRules(app_data, {{"head", "", "", ""}}, "新备注"); }, L"没有可导入");
     Rejected([&] { (void)ImportGrimToolsRules(fresh, {{"head", "records/items/test/helmet.dbr", "", ""}}, "新备注"); },
              L"codex.db");
 
@@ -634,7 +660,7 @@ void TestGrimTools(const fs::path& root) {
     }
     Check(awake_a001 && upgraded_a001 && awake_a002 && base_a002,
           "resolve upgraded or base original for awakened items");
-    const auto awakened_views = LoadPrecisionRuleViews(awakened_app);
+    const auto awakened_views = LoadPrecisionRules(awakened_app).rules;
     Check(awakened_views.size() == 4, "list awakened and original rules");
     const auto awakened_repeat = ImportGrimToolsRules(awakened_app, awakened_items, "觉醒导入");
     Check(awakened_repeat.added == 0 && awakened_repeat.duplicates == 4,
@@ -645,6 +671,356 @@ void TestGrimTools(const fs::path& root) {
     const auto mixed_summary = ImportGrimToolsRules(awakened_app, mixed, "混合");
     Check(mixed_summary.added == 2 && mixed_summary.duplicates == 1,
           "deduplicate original blue rule when it is also equipped");
+}
+
+using Json = nlohmann::json;
+const auto kBd = AsBytes(R"({"data":{"equipment":{"head":{"item":"records/items/test/helmet.dbr",
+    "prefix":"records/items/lootaffixes/prefix/test_p_b.dbr",
+    "suffix":"records/items/lootaffixes/suffix/test_s_a.dbr"},"ring1":{"item":"records/items/test/ring.dbr"}}}})");
+
+void UpdateCodex(const fs::path& path, const char* sql) {
+    sqlite3* db = nullptr;
+    Check(sqlite3_open_v2(path.u8string().c_str(), &db, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK,
+          "open codex fixture");
+    const std::unique_ptr<sqlite3, decltype(&sqlite3_close)> guard(db, sqlite3_close);
+    SqliteExec(db, sql);
+}
+
+void TestBdInput() {
+    const auto reject = [](std::string_view equipment, std::wstring_view reason) {
+        Rejected([&] {
+            ParseGrimToolsBuildData(AsBytes(std::string(R"({"data":{"equipment":)") +
+                                            std::string(equipment) + "}}"));
+        }, reason);
+    };
+    reject(R"({"head":{"item":"a","prefix":42}})", L"类型");
+    reject(R"({"head":{"item":"a"},"legs":{"item":false}})", L"类型");
+    reject(R"({"head":{"item":"a","suffix":[]}})", L"类型");
+    reject(R"({"head":{"item":"a","ascendant":"b"}})", L"不支持");
+    reject(R"({"head":{"item":"a","ascendedAffix":false}})", L"类型");
+    reject(R"({"head":{"ascendedAffix":"b"}})", L"缺少");
+    const auto optional = ParseGrimToolsBuildData(AsBytes(
+        R"({"data":{"equipment":{"weapon2":null,"head":{"item":"a","suffix":null,"component":"c","augment":"z"}}}})"));
+    Check(optional.size() == 1 && optional.front().suffix.empty(), "empty slots and optional metadata");
+    reject(R"({"head":{"prefix":"b"}})", L"缺少");
+    reject(R"({"extra":{"item":"a"}})", L"未知装备槽");
+    reject(R"({"head":{"item":"../bad"}})", L"路径");
+    reject(R"({"head":{"item":")" + std::string(513, 'a') + R"("}})", L"路径");
+    Rejected([] { ParseGrimToolsBuildData(Bytes(kMaxBuildDataSize + 1)); }, L"8 MiB");
+    Check(GrimToolsDataUrl(GrimToolsIdFromInput(L"https://www.grimtools.com/calc/AbC12345?foo=42")) ==
+          L"https://www.grimtools.com/get_build_data.php?id=AbC12345", "use fixed origin and preserve code case");
+    Rejected([] { GrimToolsDataUrl("AbC12345&x=1"); }, L"字母和数字");
+    for (const auto code : {200u, 403u, 503u}) {
+        try {
+            CheckGrimToolsResponse(code, AsBytes("<html>"), L"challenge");
+            Check(false, "expected browser verification");
+        } catch (const GrimToolsChallenge&) {
+            // 只有明确的验证响应才允许进入浏览器流程。
+        }
+    }
+    for (const auto code : {302u, 403u, 429u, 503u})
+        Rejected([=] { CheckGrimToolsResponse(code, {}); }, L"HTTP " + std::to_wstring(code));
+    Rejected([] { CheckGrimToolsResponse(200, {}); }, L"没有返回");
+    Rejected([] { CheckGrimToolsResponse(200, AsBytes(" \n<html>")); }, L"网页");
+    CheckGrimToolsResponse(200, kBd);
+    Rejected([] { FetchGrimToolsBuildData("TEST1234", [] { return true; }); }, L"取消");
+}
+
+void TestBdSnapshot(const fs::path& root) {
+    const auto app = root / L"snapshot";
+    const auto file = app / L"GDIB/filter_rules.json";
+    const auto cache = file.parent_path() / L"codex.db";
+    fs::create_directories(file.parent_path());
+    int requests = 0;
+    const auto fetch = [&] { ++requests; return kBd; };
+    const auto start = LoadPrecisionRules(app);
+    const auto prepare = [&] { return PrepareGrimToolsImport(app, start, "测试", fetch); };
+    Rejected(prepare, L"codex.db");
+    CreateCodex(cache);
+    UpdateCodex(cache, "UPDATE meta SET version=10");
+    Rejected(prepare, L"版本");
+    UpdateCodex(cache, "UPDATE meta SET version=11, stamp='sample|ZH|synthetic|'");
+    Rejected(prepare, L"Mod");
+    UpdateCodex(cache, "UPDATE meta SET stamp='|ZH|synthetic|'");
+    Rejected([&] { PrepareGrimToolsImport(app, start, std::string(128, 'x'), fetch); }, L"127");
+    Check(requests == 0, "validate before downloading");
+    Rejected([&] {
+        PrepareGrimToolsImport(app, start, "", []() -> Bytes { throw Error{L"测试超时"}; });
+    }, L"测试超时");
+    auto plan = prepare();
+    Check(plan.summary.added == 3 && !start.enabled && !fs::exists(file), "preview makes no changes");
+    UpdateCodex(cache, "UPDATE meta SET stamp='|EN|changed|'");
+    Rejected([&] { ApplyGrimToolsImport(app, plan); }, L"来源已经改变");
+    Check(!fs::exists(file), "changed catalog leaves file absent");
+    plan = prepare();
+    ApplyGrimToolsImport(app, plan);
+    Rejected([&] { ApplyGrimToolsImport(app, plan); }, L"已经改变");
+    const auto list = LoadPrecisionRules(app);
+    Check(list.rules.size() == 3 && list.rules[1].id == 2 && !list.enabled, "stable rule ids, no implicit enable");
+    for (const auto code : {200u, 403u, 429u, 503u}) {
+        Rejected([&] {
+            PrepareGrimToolsImport(app, list, "", [&] {
+                CheckGrimToolsResponse(code, AsBytes("<html>"));
+                return kBd;
+            });
+        }, code == 200 ? L"网页" : L"HTTP");
+        Check(ReadFile(file, kMaxRulesSize) == list.original, "download errors never replace existing rules");
+    }
+    Rejected([&] {
+        PrepareGrimToolsImport(app, list, "", [] { return FetchGrimToolsBuildData("TEST1234", [] { return true; }); });
+    }, L"取消");
+    Check(ReadFile(file, kMaxRulesSize) == list.original, "cancellation preserves configuration");
+    const auto preview = PrepareGrimToolsImport(app, list, "新备注", fetch);
+    Check(preview.summary.covered.size() == 3 && preview.summary.added == 3, "report other BD coverage");
+    Check(DeletePrecisionRules(app, list, {1}) == 1, "first window deletes by id");
+    Rejected([&] { DeletePrecisionRules(app, list, {2}); }, L"已经改变");
+    Rejected([&] { ApplyGrimToolsImport(app, preview); }, L"已经改变");
+    const auto remaining = LoadPrecisionRules(app);
+    Check(remaining.rules.size() == 2 && remaining.rules[0].id == 2 && remaining.rules[1].id == 3,
+          "stale preview cannot change survivors");
+    auto changed = Json::parse(list.original);
+    auto& rules = changed["profiles"][0]["precisionRules"];
+    std::swap(rules[0], rules[1]);
+    Write(file, AsBytes(changed.dump()));
+    Rejected([&] { DeletePrecisionRules(app, list, {1, 3}); }, L"已经改变");
+    const auto reordered = LoadPrecisionRules(app);
+    changed["profiles"].push_back({{"id","second"}, {"name","另一方案"}, {"fallback","hide"},
+                                    {"generalRules",Json::array()}, {"precisionRules",Json::array()}});
+    changed["activeProfileId"] = "second";
+    const auto switched = AsBytes(changed.dump());
+    Rejected([&] {
+        PrepareGrimToolsImport(app, reordered, "", [&] { Write(file, switched); return kBd; });
+    }, L"已经改变");
+    Rejected([&] { DeletePrecisionRules(app, reordered, {2}); }, L"已经改变");
+    Check(ReadFile(file, kMaxRulesSize) == switched, "profile change during download preserved byte for byte");
+    Write(file, list.original);
+    UpdateCodex(cache, "UPDATE entry SET name='新译头盔',lv=84 WHERE path LIKE '%helmet.dbr'");
+    Check(LoadPrecisionRules(app).rules.front().baseName == "新译头盔 Lv84", "current catalog label");
+    UpdateCodex(cache, "DROP TABLE meta");
+    Rejected([&] { PrepareGrimToolsImport(app, list, "", fetch); }, L"版本");
+    const auto fallback = LoadPrecisionRules(app);
+    Check(fallback.rules[0].targets == "records/items/test/helmet.dbr" &&
+          DeletePrecisionRules(app, fallback, {1, 3}) == 2 && LoadPrecisionRules(app).rules[0].id == 2,
+          "batch delete by stable id without catalog");
+}
+
+void TestBdCatalog(const fs::path& root) {
+    const auto app = root / L"catalog";
+    const auto dir = app / L"GDIB";
+    fs::create_directories(dir);
+    CreateCodex(dir / L"codex.db");
+    UpdateCodex(dir / L"codex.db", "UPDATE entry SET slot='圣物' WHERE path LIKE '%charm.dbr';"
+                                   "UPDATE entry SET grade=4 WHERE path LIKE '%ring.dbr' AND path LIKE '%/test/%'");
+    const auto helmet = "records/items/test/helmet.dbr";
+    const auto prefix = "records/items/lootaffixes/prefix/test_p_b.dbr";
+    const auto suffix = "records/items/lootaffixes/suffix/test_s_a.dbr";
+    const auto summary = ImportGrimToolsRules(app, {
+        {"head", helmet, suffix, ""}, {"chest", helmet, prefix, "unknown"},
+        {"legs", prefix, "", ""}, {"feet", "missing", "", ""},
+        {"relic", helmet, "", ""}, {"amulet", "records/items/test/charm.dbr", "", ""},
+        {"ring1", "records/items/test/ring.dbr", prefix, suffix},
+        {"ring2", "records/items/awakened/gearaccessories/rings/a002_ring.dbr", "", ""}
+    }, "同名");
+    Check(summary.unresolved == 4 && summary.skipped.size() == 4 && summary.relics == 2 &&
+          summary.added == 3, "skip unresolvable items and relics, keep both versions");
+    const auto rows = LoadPrecisionRules(app).rules;
+    Check(rows.size() == 3 && rows[0].affixes == "无词缀要求" &&
+          rows[1].baseName.find("[觉醒版]") == 0 && rows[2].baseName.find("[原版]") == 0 &&
+          rows[1].targets != rows[2].targets, "legendary base only and distinct awakened labels");
+}
+
+#ifdef GDIB_INTEROP_TEST
+// 用本地配套 GDIB 的解析、编译与求值实现验证助手输出，不访问游戏进程。
+struct TestDrop final : gdia::filter::IItemView {
+    int effectiveClass() override { return 2; }
+    int baseClass() override { return 2; }
+    int prefixClass() override { return 1; }
+    int suffixClass() override { return 1; }
+    int reqLevel() override { return 84; }
+    bool isAscended() override { return false; }
+    std::string_view baseRecord() override { return "records/items/test/helmet.dbr"; }
+    std::string_view prefixRecord() override { return "records/items/lootaffixes/prefix/test_p_a.dbr"; }
+    std::string_view suffixRecord() override { return "records/items/lootaffixes/suffix/test_s_b.dbr"; }
+    std::string_view ascendant1() override { return {}; }
+    std::string_view ascendant2() override { return "records/items/lootaffixes/ascended/test_b.dbr"; }
+    std::string_view setRecord() override { return {}; }
+    int stashCountSameBase() override { return 0; }
+    float readStat(const gdia::filter::StatSpec&) override { return 0; }
+};
+
+void CheckGdibMatch(const Bytes& bytes, std::uint64_t id, bool hidden) {
+    using namespace gdia::filter;
+    FilterConfig config;
+    Check(parseConfigJson(std::string(bytes.begin(), bytes.end()), config), "GDIB accepts helper rules");
+    ValidateFilterRules(AsBytes(serializeConfigJson(config)));
+    TestDrop drop;
+    const auto decision = evaluate(compileActiveProfile(config), drop);
+    Check(decision.fromPrecision && decision.matched && decision.matchedRuleId == id &&
+          decision.action.visibility == (hidden ? VisibilityAction::Hide : VisibilityAction::Show),
+          "GDIB first matching rule and visibility");
+}
+#endif
+
+void TestBdAscended(const fs::path& root) {
+    const auto app = root / L"ascended";
+    fs::create_directories(app / L"GDIB");
+    CreateCodex(app / L"GDIB/codex.db");
+    const auto data = AsBytes(R"({"data":{"equipment":{
+        "weapon1Alt":{}, "weapon2Alt":{},
+        "head":{"item":"records/items/test/helmet.dbr","ascendedAffix":"records/items/lootaffixes/ascended/test_a.dbr"},
+        "ring1":{"item":"records/items/test/ring.dbr","ascendedAffix":"records/items/lootaffixes/prefix/test_p_a.dbr"},
+        "ring2":{"item":"records/items/test/ring.dbr","ascendedAffix":"missing.dbr"},
+        "chest":{"item":"records/items/awakened/gearaccessories/rings/a002_ring.dbr",
+                 "ascendedAffix":"records/items/lootaffixes/ascended/test_a.dbr"}
+    }}})");
+    const auto plan = PrepareGrimToolsImport(app, LoadPrecisionRules(app), "飞升", [&] { return data; });
+    Check(plan.summary.equipment == 4 && plan.summary.unresolved == 2 && plan.summary.added == 3,
+          "ignore empty swap slots, skip unknown and wrong ascended affixes");
+    auto config = Json::parse(plan.output);
+    const auto& rules = config["profiles"][0]["precisionRules"];
+    const auto& cond = rules[0]["conditions"].at(0);
+    Check(cond["affixSlot"] == "ascendant" && cond["affixPaths"].size() == 2 &&
+          rules[1]["conditions"].empty() && rules[2]["conditions"].empty(),
+          "match ascended family on rare items, keep legendary and original base-only");
+#ifdef GDIB_INTEROP_TEST
+    config["enabled"] = true;
+    CheckGdibMatch(AsBytes(config.dump()), 1, false);
+#endif
+}
+
+void TestBdPriority(const fs::path& root) {
+    const auto app = root / L"priority";
+    const auto dir = app / L"GDIB";
+    const auto file = dir / L"filter_rules.json";
+    fs::create_directories(dir);
+    CreateCodex(dir / L"codex.db");
+    const auto prepare = [&] {
+        return PrepareGrimToolsImport(app, LoadPrecisionRules(app), "测试", [] { return kBd; });
+    };
+    auto config = Json::parse(prepare().output);
+    config["enabled"] = true;
+    auto& rules = config["profiles"][0]["precisionRules"];
+    const auto first = rules[0];
+    const auto second = rules[1];
+    auto& cond = rules[0]["conditions"][0];
+    auto& paths = cond["affixPaths"];
+    Check(paths.size() == 3 && paths[0] == "records/items/lootaffixes/prefix/test_p_c.dbr" &&
+          paths[1] == "records/items/lootaffixes/prefix/test_p_a.dbr", "GDIB level order");
+    std::reverse(paths.begin(), paths.end());
+    cond["value"] = 0.0;
+    const auto before = AsBytes(config.dump());
+    Write(file, before);
+    const auto same = prepare();
+    ApplyGrimToolsImport(app, same);
+    Check(same.summary.duplicates == 3 && same.output.empty() && ReadFile(file, kMaxRulesSize) == before,
+          "ignore order and numeric formatting, no write for all duplicates");
+
+    const auto verify = [&](const Json& existing, bool hidden, bool disabled = false, bool changed = false) {
+        rules = Json::array({existing});
+        const auto original = AsBytes(config.dump());
+        Write(file, original);
+        const auto plan = prepare();
+        const auto& s = plan.summary;
+        Check(s.added == 3 && s.duplicates == 0 && s.conflicts.size() == (hidden ? 1u : 0u) &&
+              (!hidden || s.conflicts.front() == 1) && s.disabled.size() == (disabled ? 1u : 0u) &&
+              s.changedTiers.size() == (changed ? 1u : 0u), "distinguish conflicts, disabled, target and tiers");
+        Check(Json::parse(plan.output)["profiles"][0]["precisionRules"][0] == existing &&
+              ReadFile(file, kMaxRulesSize) == original, "preserve old rule and priority");
+#ifdef GDIB_INTEROP_TEST
+        CheckGdibMatch(plan.output, hidden || changed ? 1 : 4, hidden);
+#endif
+    };
+    auto old = first;
+    old["enabled"] = false;
+    verify(old, false, true);
+    old = first;
+    old["targetBaseRecords"] = {"records/items/test/charm.dbr"};
+    verify(old, false);
+    old = first;
+    old["action"]["visibility"] = "hide";
+    verify(old, true);
+    old["name"] = "另一备注";
+    verify(old, true);
+    old["conditions"].push_back(second["conditions"][0]);
+    verify(old, true);
+    old["conditions"] = Json::array();
+    verify(old, true);
+    old = first;
+    old["conditions"][0]["affixPaths"].push_back("records/items/obsolete.dbr");
+    verify(old, false, false, true);
+    old = first;
+    old["action"]["beam"] = "legendary";
+    rules = Json::array({old});
+    Write(file, AsBytes(config.dump()));
+    const auto different = prepare();
+    Check(different.summary.added == 3 && different.summary.otherActions == std::vector<std::uint64_t>{1},
+          "do not deduplicate other actions");
+    old["action"]["visibility"] = "hide";
+    old["primaryBaseRecord"] = "obsolete.dbr";
+    old["targetBaseRecords"] = Json::array();
+    old["baseFamily"] = "family-helmet";
+    old["allTiers"] = true;
+    old["conditions"][0]["affixPaths"] = {"obsolete-affix.dbr"};
+    old["conditions"][0]["affixFamily"] = "prefix-family";
+    rules = Json::array({old});
+    Write(file, AsBytes(config.dump()));
+    Check(prepare().summary.conflicts == std::vector<std::uint64_t>{1}, "legacy family fallback");
+}
+
+void TestBdLimits(const fs::path& root) {
+    const auto app = root / L"limits";
+    const auto file = app / L"GDIB/filter_rules.json";
+    fs::create_directories(file.parent_path());
+    CreateCodex(file.parent_path() / L"codex.db");
+    const auto prepare = [&] {
+        return PrepareGrimToolsImport(app, LoadPrecisionRules(app), "测试", [] { return kBd; });
+    };
+    const auto base = Json::parse(prepare().output);
+    auto config = base;
+    auto& profile = config["profiles"][0];
+    auto& rules = profile["precisionRules"];
+    profile["generalRules"] = Json::array({rules[0]});
+    auto& general = profile["generalRules"][0];
+    Rejected([&] { ValidateFilterRules(AsBytes(config.dump())); }, L"编号");
+    general["id"] = 5;
+    general["conditions"][0]["kind"] = "item_stat";
+    const auto broken = AsBytes(config.dump());
+    Write(file, broken);
+    Rejected(prepare, L"#5");
+    Check(ReadFile(file, kMaxRulesSize) == broken, "bad existing general rule untouched");
+    general["conditions"][0]["kind"] = "affix_stat";
+    ValidateFilterRules(AsBytes(config.dump()));
+    rules[0]["targetBaseRecords"] = "bad";
+    Rejected([&] { ValidateFilterRules(AsBytes(config.dump())); }, L"格式");
+    rules[0]["targetBaseRecords"] = Json::array();
+    rules[0]["conditions"][0]["affixPaths"] = {false};
+    Rejected([&] { ValidateFilterRules(AsBytes(config.dump())); }, L"格式");
+    config = base;
+    config["profiles"][0]["precisionRules"].erase(2);
+    for (const auto id : {0ULL, 18446744073709551615ULL}) {
+        config["nextRuleId"] = id;
+        Rejected([&] { ValidateFilterRules(AsBytes(config.dump())); }, L"格式");
+    }
+    config["nextRuleId"] = kMaxRuleId;
+    Write(file, AsBytes(config.dump()));
+    Rejected(prepare, L"编号不足");
+
+    // 先求出紧凑格式下新增一条的长度，再分别构造正好达到上限和超过一字节的输入。
+    config["nextRuleId"] = 3;
+    config["padding"] = "";
+    Write(file, AsBytes(config.dump()));
+    const auto length = Json::parse(prepare().output).dump().size();
+    config["padding"] = std::string(kMaxRulesSize - length + 1, 'x');
+    Write(file, AsBytes(config.dump()));
+    Rejected(prepare, L"16 MiB");
+    Check(ReadFile(file, kMaxRulesSize) == AsBytes(config.dump()), "oversize write preserves original");
+    config["padding"].get_ref<std::string&>().pop_back();
+    Write(file, AsBytes(config.dump()));
+    const auto plan = prepare();
+    Check(plan.output.size() == kMaxRulesSize, "compact output exactly at size limit");
+    ApplyGrimToolsImport(app, plan);
+    Check(DeletePrecisionRules(app, LoadPrecisionRules(app), {1}) == 1 && LoadPrecisionRules(app).rules.size() == 2,
+          "delete from compact document stays readable");
 }
 
 void RunTests() {
@@ -756,6 +1132,12 @@ void RunTests() {
     TestMigration(sandbox.path);
     TestRules(sandbox.path);
     TestGrimTools(sandbox.path);
+    TestBdInput();
+    TestBdSnapshot(sandbox.path);
+    TestBdCatalog(sandbox.path);
+    TestBdAscended(sandbox.path);
+    TestBdPriority(sandbox.path);
+    TestBdLimits(sandbox.path);
 
     DeployFiles(directory, app_data, gdib);
     const auto gdib_data = current.parent_path();

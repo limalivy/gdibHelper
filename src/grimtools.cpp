@@ -8,12 +8,11 @@
 #include <algorithm>
 #include <cstdint>
 #include <string>
-#include <set>
+#include <iterator>
 
 namespace helper {
 namespace {
 using Json = nlohmann::json;
-constexpr std::size_t kMaxBuildDataSize = 8 * 1024 * 1024;
 
 class InternetHandle {
 public:
@@ -60,17 +59,35 @@ bool IsGrimToolsHost(const std::wstring& host) {
 
 std::string Field(const Json& object, const char* key) {
     const auto it = object.find(key);
-    if (it == object.end() || !it->is_string()) return {};
-    return it->get<std::string>();
+    if (it == object.end() || it->is_null()) return {};
+    if (!it->is_string()) throw Error{L"BD 中的装备或词缀字段类型错误，已取消导入。"};
+    const auto& path = it->get_ref<const std::string&>();
+    if (path.size() > 512 || path.find("..") != std::string::npos ||
+        std::any_of(path.begin(), path.end(), [](unsigned char c) { return c < 32; })) {
+        throw Error{L"BD 中的装备或词缀路径无效。"};
+    }
+    return path;
 }
 
 void AddEquipment(const std::string& slot, const Json& value, std::vector<BuildEquipment>& out) {
+    if (value.is_null()) return;
     if (!value.is_object()) {
         throw Error{L"GrimTools 返回的装备数据结构无法识别。"};
     }
-    auto item = Field(value, "item");
-    if (item.empty()) return;
-    out.push_back({slot, std::move(item), Field(value, "prefix"), Field(value, "suffix")});
+    for (auto it = value.begin(); it != value.end(); ++it) {
+        if (it.key() == "item" || it.key() == "prefix" || it.key() == "suffix" ||
+            it.key() == "ascendedAffix" ||
+            it.key() == "component" || it.key() == "augment" || it.key() == "completionBonus" ||
+            it.key() == "illusion" || it.key() == "seed" || it.key() == "relicBonus" ||
+            it.key() == "relic" || it.key() == "transmute" || it.key() == "relicSeed" ||
+            it.value().is_null() || it.value() == "") continue;
+        throw Error{L"BD 包含当前不支持的装备字段，为避免放宽匹配，已取消导入。"};
+    }
+    BuildEquipment part{slot, Field(value, "item"), Field(value, "prefix"), Field(value, "suffix"),
+                        Field(value, "ascendedAffix")};
+    if (!part.item.empty()) out.push_back(std::move(part));
+    else if (!part.prefix.empty() || !part.suffix.empty() || !part.ascendedAffix.empty())
+        throw Error{L"BD 词缀缺少对应装备。"};
 }
 }
 
@@ -115,17 +132,16 @@ std::string GrimToolsIdFromInput(std::wstring_view input) {
             throw Error{L"BD 短码只能包含英文字母和数字。"};
         }
     }
-    return std::string(id.begin(), id.end());
+    std::string code;
+    for (const auto c : id) code.push_back(static_cast<char>(c));
+    return code;
 }
 
 std::vector<BuildEquipment> ParseGrimToolsBuildData(const Bytes& data) {
-    auto bytes = data;
-    if (bytes.size() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) {
-        bytes.erase(bytes.begin(), bytes.begin() + 3);
-    }
+    if (data.size() > kMaxBuildDataSize) throw Error{L"BD 数据超过 8 MiB。"};
     Json root;
     try {
-        root = Json::parse(bytes, [](int depth, Json::parse_event_t, Json&) {
+        root = Json::parse(data, [](int depth, Json::parse_event_t, Json&) {
             if (depth > 64) {
                 throw Error{L"GrimTools 返回的数据嵌套过深。"};
             }
@@ -150,21 +166,33 @@ std::vector<BuildEquipment> ParseGrimToolsBuildData(const Bytes& data) {
     constexpr const char* kSlotOrder[] = {
         "weapon1", "weapon2", "weapon1Alt", "weapon2Alt", "head", "shoulders", "chest", "hands",
         "legs", "feet", "waist", "amulet", "ring1", "ring2", "medal", "relic"};
-    std::set<std::string> seen;
+    std::size_t recognized = 0;
     for (const auto* slot : kSlotOrder) {
         const auto it = equipment.find(slot);
         if (it == equipment.end()) continue;
         AddEquipment(slot, *it, result);
-        seen.insert(slot);
+        ++recognized;
     }
-    for (auto it = equipment.begin(); it != equipment.end(); ++it) {
-        if (seen.count(it.key()) != 0) continue;
-        AddEquipment(it.key(), it.value(), result);
-    }
+    if (recognized != equipment.size()) throw Error{L"BD 含有未知装备槽，已取消导入。"};
     return result;
 }
 
-Bytes FetchGrimToolsBuildData(const std::string& id) {
+void CheckGrimToolsResponse(unsigned status, const Bytes& data, std::wstring_view mitigation) {
+    if (mitigation == L"challenge")
+        throw GrimToolsChallenge{{L"GrimTools 要求通过浏览器验证。"}};
+    if (status != 200) {
+        std::wstring message = L"GrimTools 返回 HTTP " + std::to_wstring(status) + L"。";
+        if (status == 403 || status == 429 || status == 503)
+            message += L"站点可能限制了请求。可稍后重试或选择本地 BD JSON。";
+        throw Error{message};
+    }
+    if (data.empty()) throw Error{L"GrimTools 没有返回 BD 数据。"};
+    auto first = std::find_if_not(data.begin(), data.end(), [](auto c) { return c <= ' '; });
+    if (first != data.end() && *first == '<')
+        throw Error{L"GrimTools 返回了网页（可能需要验证），请稍后重试或使用本地 BD JSON。"};
+}
+
+std::wstring GrimToolsDataUrl(const std::string& id) {
     if (id.empty() || id.size() > 32) {
         throw Error{L"无法识别的 GrimTools BD 短码。"};
     }
@@ -173,26 +201,36 @@ Bytes FetchGrimToolsBuildData(const std::string& id) {
             throw Error{L"BD 短码只能包含英文字母和数字。"};
         }
     }
-    const std::wstring url = L"https://www.grimtools.com/get_build_data.php?id=" +
-                             std::wstring(id.begin(), id.end());
+    return L"https://www.grimtools.com/get_build_data.php?id=" + std::wstring(id.begin(), id.end());
+}
+
+Bytes FetchGrimToolsBuildData(const std::string& id, const std::function<bool()>& cancelled) {
+    const auto check = [&] {
+        if (cancelled && cancelled()) throw Error{L"已取消导入。"};
+    };
+    check();
+    const auto url = GrimToolsDataUrl(id);
     const InternetHandle session(InternetOpenW(L"GDIBHelper/1.0.2", INTERNET_OPEN_TYPE_PRECONFIG,
                                                nullptr, nullptr, 0));
     if (!session.valid()) {
         throw Error{WithWinError(L"无法初始化网络访问。", GetLastError())};
     }
     DWORD timeout = 15000;
-    InternetSetOptionW(session.get(), INTERNET_OPTION_CONNECT_TIMEOUT, &timeout, sizeof(timeout));
+    const auto set_timeout = [&](DWORD option) {
+        if (!InternetSetOptionW(session.get(), option, &timeout, sizeof(timeout)))
+            throw Error{WithWinError(L"设置网络超时失败。", GetLastError())};
+    };
+    set_timeout(INTERNET_OPTION_CONNECT_TIMEOUT);
     timeout = 20000;
-    InternetSetOptionW(session.get(), INTERNET_OPTION_RECEIVE_TIMEOUT, &timeout, sizeof(timeout));
-    InternetSetOptionW(session.get(), INTERNET_OPTION_SEND_TIMEOUT, &timeout, sizeof(timeout));
-    BOOL decoding = TRUE;
-    InternetSetOptionW(session.get(), INTERNET_OPTION_HTTP_DECODING, &decoding, sizeof(decoding));
+    set_timeout(INTERNET_OPTION_RECEIVE_TIMEOUT);
+    set_timeout(INTERNET_OPTION_SEND_TIMEOUT);
 
-    const auto headers = L"User-Agent: GDIBHelper/1.0.2\r\nAccept: application/json\r\n";
+    constexpr wchar_t headers[] = L"Accept: application/json\r\n";
+    check();
     const InternetHandle request(InternetOpenUrlW(
-        session.get(), url.c_str(), headers, -1,
+        session.get(), url.c_str(), headers, static_cast<DWORD>(std::size(headers) - 1),
         INTERNET_FLAG_SECURE | INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_UI | INTERNET_FLAG_NO_CACHE_WRITE |
-            INTERNET_FLAG_PRAGMA_NOCACHE,
+            INTERNET_FLAG_PRAGMA_NOCACHE | INTERNET_FLAG_NO_COOKIES | INTERNET_FLAG_NO_AUTO_REDIRECT,
         0));
     if (!request.valid()) {
         throw Error{WithWinError(L"无法连接 GrimTools。请检查网络连接或代理设置。", GetLastError())};
@@ -203,16 +241,15 @@ Bytes FetchGrimToolsBuildData(const std::string& id) {
                         &status_size, nullptr)) {
         throw Error{WithWinError(L"无法读取 GrimTools 的响应状态。", GetLastError())};
     }
-    if (status != 200) {
-        std::wstring message = L"GrimTools 返回了错误（HTTP " + std::to_wstring(status) + L"）。";
-        if (status == 403 || status == 429 || status == 503) {
-            message += L"请求可能触发了 Cloudflare 人机验证，请稍后重试。";
-        }
-        throw Error{message};
-    }
+    check();
+    wchar_t mitigation[64] = L"cf-mitigated";
+    DWORD size = sizeof(mitigation);
+    if (!HttpQueryInfoW(request.get(), HTTP_QUERY_CUSTOM, mitigation, &size, nullptr)) mitigation[0] = 0;
+    if (status != 200) CheckGrimToolsResponse(status, {}, mitigation);
     Bytes bytes;
     std::uint8_t buffer[8192];
     for (;;) {
+        check();
         DWORD read = 0;
         if (!InternetReadFile(request.get(), buffer, sizeof(buffer), &read)) {
             throw Error{WithWinError(L"读取 GrimTools 返回的数据失败。", GetLastError())};
@@ -223,9 +260,8 @@ Bytes FetchGrimToolsBuildData(const std::string& id) {
         }
         bytes.insert(bytes.end(), buffer, buffer + read);
     }
-    if (bytes.empty()) {
-        throw Error{L"GrimTools 没有返回 BD 数据。"};
-    }
+    check();
+    CheckGrimToolsResponse(status, bytes, mitigation);
     return bytes;
 }
 }

@@ -7,14 +7,40 @@
 namespace helper {
 namespace {
 constexpr auto kRulesFile = L"filter_rules.json";
-constexpr auto kMaxRulesSize = 16 * 1024 * 1024;
 using Json = nlohmann::json;
 
 [[noreturn]] void InvalidRules() {
     throw Error{L"过滤规则文件格式无效。请使用盒子助手导出的过滤规则 JSON 文件。"};
 }
 
+void CheckPaths(const Json& object, const char* field) {
+    const auto it = object.find(field);
+    if (it == object.end()) return;
+    if (!it->is_array()) InvalidRules();
+    for (const auto& path : *it) {
+        if (!path.is_string() || path.get_ref<const std::string&>().empty()) InvalidRules();
+    }
+}
+
+void CheckConditions(const Json& rule, bool precision, const std::wstring& location) {
+    const auto conditions = rule.find("conditions");
+    if (!precision && conditions == rule.end()) return;
+    if (conditions == rule.end() || !conditions->is_array()) InvalidRules();
+    for (const auto& condition : *conditions) {
+        if (!condition.is_object()) InvalidRules();
+        const auto kind = condition.value("kind", std::string{});
+        if (kind != "affix" && kind != "affix_stat" && !(precision && kind == "item_stat")) {
+            throw Error{location + L" 的条件类型不受当前盒子支持。"};
+        }
+        const auto slot = condition.value("affixSlot", "any");
+        if (slot != "any" && slot != "prefix" && slot != "suffix" && slot != "ascendant") InvalidRules();
+        if (condition.contains("allTiers") && !condition.at("allTiers").is_boolean()) InvalidRules();
+        CheckPaths(condition, "affixPaths");
+    }
+}
+
 void CheckRules(const Bytes& bytes) {
+    if (bytes.size() > kMaxRulesSize) throw Error{L"过滤配置超过 16 MiB，已保留原文件。"};
     try {
         const auto root = Json::parse(bytes, [](int depth, Json::parse_event_t, Json&) {
             if (depth > 32) {
@@ -32,7 +58,9 @@ void CheckRules(const Bytes& bytes) {
             !profiles.is_array() || profiles.empty()) {
             InvalidRules();
         }
+        if (root.at("nextRuleId") == 0 || root.at("nextRuleId") > kMaxRuleId) InvalidRules();
         std::unordered_set<std::string> ids;
+        std::unordered_set<std::uint64_t> rule_ids;
         for (const auto& profile : profiles) {
             const auto id = profile.at("id").get<std::string>();
             if (id.empty() || !ids.insert(id).second || !profile.at("name").is_string() ||
@@ -46,10 +74,20 @@ void CheckRules(const Bytes& bytes) {
                 }
                 for (const auto& rule : rules) {
                     if (!rule.at("id").is_number_unsigned() || !rule.at("enabled").is_boolean() ||
-                        !rule.at("action").is_object() ||
-                        (std::string_view(list) == "precisionRules" && !rule.at("conditions").is_array())) {
+                        !rule.at("action").is_object()) {
                         InvalidRules();
                     }
+                    const auto number = rule.at("id").get<std::uint64_t>();
+                    if (!number || number >= kMaxRuleId || !rule_ids.insert(number).second) {
+                        throw Error{L"规则编号无效、超出范围或重复，已保留原配置。"};
+                    }
+                    const bool precision = std::string_view(list) == "precisionRules";
+                    if (precision) {
+                        CheckPaths(rule, "targetBaseRecords");
+                        if (rule.contains("allTiers") && !rule.at("allTiers").is_boolean()) InvalidRules();
+                    }
+                    CheckConditions(rule, precision, L"方案 " + fs::u8path(id).wstring() +
+                                    L" 中规则 #" + std::to_wstring(number));
                 }
             }
         }

@@ -46,6 +46,44 @@ struct State {
     std::wstring zip_error;
 };
 
+void AddMaintenanceTips(HWND window) {
+    static constexpr struct {
+        int id;
+        const wchar_t* text;
+    } tips[] = {
+        {IDC_MIGRATE, L"从 IAGD 存档生成待导入文件。下次启动游戏时，盒子会自动去重并导入装备。"},
+        {IDC_EXPORT_RULES, L"将全部过滤方案、规则和启用状态保存为 JSON 文件，方便备份或分享。"},
+        {IDC_IMPORT_RULES, L"从 JSON 文件恢复过滤配置。确认后会替换全部现有方案和规则。"},
+        {IDC_BD_IMPORT, L"从 GrimTools 在线或本地 BD 生成精确过滤规则，也可查看和删除当前方案的规则。"},
+        {IDC_UNINSTALL, L"卸载装备盒子，可选择保留或删除本机盒子数据。游戏和角色存档不受影响。"},
+    };
+    const auto tooltip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
+        WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+        window, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!tooltip) return;
+    RECT bounds{0, 0, 210, 0};
+    MapDialogRect(window, &bounds);
+    SendMessageW(tooltip, TTM_SETMAXTIPWIDTH, 0, bounds.right);
+    for (const auto& tip : tips) {
+        const auto button = GetDlgItem(window, tip.id);
+        TOOLINFOW tool{};
+        tool.cbSize = sizeof(tool);
+        tool.hwnd = window;
+        tool.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+        tool.uId = reinterpret_cast<UINT_PTR>(button);
+        tool.lpszText = const_cast<LPWSTR>(tip.text);
+        SendMessageW(tooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tool));
+        // 未选择游戏目录时卸载按钮被禁用，鼠标消息会发给主窗口。
+        if (tip.id == IDC_UNINSTALL) {
+            tool.uFlags = TTF_SUBCLASS;
+            tool.uId = tip.id;
+            GetWindowRect(button, &tool.rect);
+            MapWindowPoints(HWND_DESKTOP, window, reinterpret_cast<POINT*>(&tool.rect), 2);
+            SendMessageW(tooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tool));
+        }
+    }
+}
+
 struct PickerType {
     const wchar_t* title;
     const wchar_t* label = nullptr;
@@ -374,6 +412,7 @@ INT_PTR CALLBACK DialogProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         switch (message) {
         case WM_INITDIALOG:
             DragAcceptFiles(window, TRUE);
+            AddMaintenanceTips(window);
             state->game_directory = FindSteamGame();
             if (state->zip_path.empty()) {
                 Refresh(window, *state);
@@ -452,6 +491,10 @@ INT_PTR CALLBACK DialogProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
 }
 }
 
+std::filesystem::path helper::ChooseGrimToolsJson(HWND parent) {
+    return ChoosePath(parent, {L"选择 GrimTools BD 原始数据", L"GrimTools BD JSON", L"*.json"});
+}
+
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     if (!Is64BitWindows()) {
         return DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_UNSUPPORTED_SYSTEM), nullptr,
@@ -462,7 +505,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         return 1;
     }
     const INITCOMMONCONTROLSEX controls{sizeof(INITCOMMONCONTROLSEX),
-                                        ICC_STANDARD_CLASSES | ICC_LISTVIEW_CLASSES};
+                                        ICC_STANDARD_CLASSES | ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES};
     InitCommonControlsEx(&controls);
     State state;
     int count = 0;

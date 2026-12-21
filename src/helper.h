@@ -97,37 +97,67 @@ struct BuildEquipment {
     std::string item;    // 底材 DBR，可为空（空条目会被忽略）
     std::string prefix;  // 前缀 DBR，可为空
     std::string suffix;  // 后缀 DBR，可为空
+    std::string ascendedAffix;  // 飞升词缀 DBR，可为空
 };
 
 // 从完整链接或短码中提取 BD 短码；格式错误时抛出 Error。
 std::string GrimToolsIdFromInput(std::wstring_view input);
 // 解析 get_build_data.php 的响应，只保留带底材的装备条目。
 std::vector<BuildEquipment> ParseGrimToolsBuildData(const Bytes& data);
-// 通过系统代理设置访问 GrimTools 并下载指定 BD 的构建数据。
-Bytes FetchGrimToolsBuildData(const std::string& id);
+inline constexpr std::size_t kMaxBuildDataSize = 8 * 1024 * 1024;
+inline constexpr std::size_t kMaxRulesSize = 16 * 1024 * 1024;
+inline constexpr std::uint64_t kMaxRuleId = (1ULL << 53) - 1;
+struct GrimToolsChallenge : Error {};
+std::wstring GrimToolsDataUrl(const std::string& id);
+// 沿用 Windows 网络设置。仅当服务器明确要求浏览器验证时才切换到交互流程。
+Bytes FetchGrimToolsBuildData(const std::string& id, const std::function<bool()>& cancelled = {});
+void CheckGrimToolsResponse(unsigned status, const Bytes& data, std::wstring_view mitigation = {});
 
 void ValidateFilterRules(const Bytes& bytes);
 
 struct PrecisionRuleView {
-    std::size_t index = 0;  // 当前方案 precisionRules 中的顺序下标
+    std::uint64_t id = 0;
+    std::string status;
+    std::string targets;
     std::string baseName;   // UTF-8，装备名
     std::string affixes;    // UTF-8，词缀要求摘要
     std::string remark;     // UTF-8，备注
+};
+
+struct PrecisionRuleList {
+    Bytes original;
+    std::string profileId;
+    std::string profileName;
+    bool enabled = false;
+    std::vector<PrecisionRuleView> rules;
 };
 
 struct BdImportSummary {
     std::size_t equipment = 0;
     std::size_t added = 0;
     std::size_t duplicates = 0;
+    std::size_t relics = 0;
+    std::size_t unresolved = 0;
+    std::vector<std::uint64_t> conflicts;
+    std::vector<std::uint64_t> otherActions;
+    std::vector<std::uint64_t> disabled;
+    std::vector<std::uint64_t> covered;
+    std::vector<std::uint64_t> changedTiers;
+    std::vector<std::string> skipped;
 };
 
-// 读取 GDIB 图鉴缓存并生成精确规则，追加到当前生效方案。
-BdImportSummary ImportGrimToolsRules(const fs::path& local_app_data,
-                                     const std::vector<BuildEquipment>& equipment,
-                                     const std::string& remark);
-// 读取当前生效方案里的全部精确规则，供导入工具窗口展示和筛选。
-std::vector<PrecisionRuleView> LoadPrecisionRuleViews(const fs::path& local_app_data);
-// 按 precisionRules 下标批量删除精确规则；下标必须属于当前方案。
+struct BdImportPlan {
+    BdImportSummary summary;
+    std::string catalogStamp;
+    Bytes original;
+    Bytes output;
+};
+
+// 在后台只生成待确认的修改。提交时在操作锁内再次检查文件及图鉴来源。
+PrecisionRuleList LoadPrecisionRules(const fs::path& local_app_data);
+BdImportPlan PrepareGrimToolsImport(const fs::path& local_app_data, const PrecisionRuleList& list,
+                                    const std::string& remark, const std::function<Bytes()>& fetch);
+void ApplyGrimToolsImport(const fs::path& local_app_data, const BdImportPlan& plan);
 std::size_t DeletePrecisionRules(const fs::path& local_app_data,
-                                 const std::vector<std::size_t>& indexes);
+                                 const PrecisionRuleList& list, const std::vector<std::uint64_t>& ids);
 }

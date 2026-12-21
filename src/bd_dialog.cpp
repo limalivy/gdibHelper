@@ -7,6 +7,9 @@
 #include <commctrl.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <future>
 #include <exception>
 #include <optional>
 #include <set>
@@ -58,29 +61,13 @@ std::wstring Lower(std::wstring text) {
     return text;
 }
 
-class WaitCursor {
-public:
-    WaitCursor() : previous_(SetCursor(LoadCursorW(nullptr, IDC_WAIT))) {}
-    WaitCursor(const WaitCursor&) = delete;
-    WaitCursor& operator=(const WaitCursor&) = delete;
-    ~WaitCursor() { Restore(); }
-
-    void Restore() {
-        if (restored_) return;
-        SetCursor(previous_ ? previous_ : LoadCursorW(nullptr, IDC_ARROW));
-        restored_ = true;
-    }
-
-private:
-    HCURSOR previous_;
-    bool restored_ = false;
-};
-
 struct UiRule {
-    std::size_t index = 0;
+    std::uint64_t id = 0;
     std::wstring baseName;
     std::wstring affixes;
     std::wstring remark;
+    std::wstring status;
+    std::wstring targets;
 };
 
 struct RemarkChoice {
@@ -89,7 +76,12 @@ struct RemarkChoice {
 };
 
 struct DialogState {
+    PrecisionRuleList snapshot;
     std::vector<UiRule> rules;
+    std::atomic<bool> cancelled{false};
+    bool closing = false;
+    ULONGLONG deadline = 0;
+    std::future<BdImportPlan> pending;
     std::vector<RemarkChoice> remarks;
     HWND list = nullptr;
     bool refreshing = false;
@@ -125,19 +117,19 @@ HWND CreateRuleList(HWND window) {
     }
     ShowWindow(host, SW_HIDE);
     ListView_SetExtendedListViewStyle(
-        list, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_CHECKBOXES | LVS_EX_DOUBLEBUFFER);
+        list, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_CHECKBOXES | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
     const auto font = reinterpret_cast<HFONT>(
         SendMessageW(window, WM_GETFONT, 0, 0));
     SendMessageW(list, WM_SETFONT, reinterpret_cast<WPARAM>(font ? font : GetStockObject(DEFAULT_GUI_FONT)), TRUE);
     RECT client{};
     GetClientRect(list, &client);
-    const int width = std::max<int>(300, client.right - client.left - GetSystemMetrics(SM_CXVSCROLL) - 12);
-    const int first = width * 35 / 100;
-    const int second = width * 42 / 100;
-    const int third = width - first - second;
-    AddColumn(list, 0, L"装备名", first);
-    AddColumn(list, 1, L"要求的词缀", second);
-    AddColumn(list, 2, L"备注", third);
+    // 为长列表的竖向滚动条预留空间，默认显示全部五列，长内容可悬停查看。
+    const int width = client.right - client.left - GetSystemMetricsForDpi(SM_CXVSCROLL, GetDpiForWindow(list));
+    AddColumn(list, 0, L"装备名", width * 25 / 100);
+    AddColumn(list, 1, L"编号 / 动作 / 档位", width * 20 / 100);
+    AddColumn(list, 2, L"词缀与条件", width * 22 / 100);
+    AddColumn(list, 3, L"备注", width * 13 / 100);
+    AddColumn(list, 4, L"目标路径（DBR）", width * 20 / 100);
     return list;
 }
 
@@ -151,10 +143,10 @@ void UpdateSelectionInfo(HWND window, const DialogState& state) {
             }
         }
     }
-    const auto text = L"共 " + std::to_wstring(state.rules.size()) + L" 条精确过滤规则，当前显示 " +
-                      std::to_wstring(visible) + L" 条，已选择 " + std::to_wstring(checked) + L" 条";
+    const auto text = L"共 " + std::to_wstring(state.rules.size()) + L" 条，显示 " +
+                      std::to_wstring(visible) + L" 条，已选 " + std::to_wstring(checked) + L" 条";
     SetDlgItemTextW(window, IDC_BD_COUNT, text.c_str());
-    EnableWindow(GetDlgItem(window, IDC_BD_DELETE), checked > 0);
+    EnableWindow(GetDlgItem(window, IDC_BD_DELETE), checked > 0 && !state.pending.valid());
 }
 
 void RefreshList(HWND window, DialogState& state) {
@@ -170,7 +162,8 @@ void RefreshList(HWND window, DialogState& state) {
     state.refreshing = true;
     SendMessageW(state.list, WM_SETREDRAW, FALSE, 0);
     ListView_DeleteAllItems(state.list);
-    for (const auto& rule : state.rules) {
+    for (std::size_t i = 0; i < state.rules.size(); ++i) {
+        const auto& rule = state.rules[i];
         if (!item_filter.empty() && Lower(rule.baseName).find(item_filter) == std::wstring::npos) continue;
         if (!affix_filter.empty() && Lower(rule.affixes).find(affix_filter) == std::wstring::npos) continue;
         if (remark_filter && rule.remark != *remark_filter) continue;
@@ -178,11 +171,14 @@ void RefreshList(HWND window, DialogState& state) {
         item.mask = LVIF_TEXT | LVIF_PARAM;
         item.iItem = ListView_GetItemCount(state.list);
         item.pszText = const_cast<wchar_t*>(rule.baseName.c_str());
-        item.lParam = static_cast<LPARAM>(rule.index);
+        // Win32 的 LPARAM 放不下完整的规则 ID，只用作本次快照的行号。
+        item.lParam = static_cast<LPARAM>(i);
         const auto position = ListView_InsertItem(state.list, &item);
         if (position < 0) continue;
-        ListView_SetItemText(state.list, position, 1, const_cast<wchar_t*>(rule.affixes.c_str()));
-        ListView_SetItemText(state.list, position, 2, const_cast<wchar_t*>(rule.remark.c_str()));
+        ListView_SetItemText(state.list, position, 1, const_cast<wchar_t*>(rule.status.c_str()));
+        ListView_SetItemText(state.list, position, 2, const_cast<wchar_t*>(rule.affixes.c_str()));
+        ListView_SetItemText(state.list, position, 3, const_cast<wchar_t*>(rule.remark.c_str()));
+        ListView_SetItemText(state.list, position, 4, const_cast<wchar_t*>(rule.targets.c_str()));
         ListView_SetItemState(state.list, position, INDEXTOSTATEIMAGEMASK(1), LVIS_STATEIMAGEMASK);
     }
     SendMessageW(state.list, WM_SETREDRAW, TRUE, 0);
@@ -220,54 +216,151 @@ void RebuildRemarkChoices(HWND window, DialogState& state, bool reset_to_all) {
 }
 
 void ReloadAll(HWND window, DialogState& state, bool reset_remark_to_all) {
-    const auto views = LoadPrecisionRuleViews(LocalAppData());
+    auto snapshot = LoadPrecisionRules(LocalAppData());
     std::vector<UiRule> rules;
-    rules.reserve(views.size());
-    for (const auto& view : views) {
-        rules.push_back({view.index, Utf8ToWide(view.baseName), Utf8ToWide(view.affixes), Utf8ToWide(view.remark)});
+    rules.reserve(snapshot.rules.size());
+    for (const auto& view : snapshot.rules) {
+        rules.push_back({view.id, Utf8ToWide(view.baseName), Utf8ToWide(view.affixes), Utf8ToWide(view.remark),
+                         Utf8ToWide(view.status), Utf8ToWide(view.targets)});
     }
+    state.snapshot = std::move(snapshot);
+    const auto status = L"当前方案「" + Utf8ToWide(state.snapshot.profileName) +
+        (state.snapshot.enabled ? L"」，过滤已开启。" : L"」，过滤已关闭。需在盒子过滤页开启。");
+    SetDlgItemTextW(window, IDC_BD_STATUS, status.c_str());
     state.rules = std::move(rules);
     RebuildRemarkChoices(window, state, reset_remark_to_all);
     RefreshList(window, state);
 }
 
-void ImportBuild(HWND window, DialogState& state) {
-    const auto link = ControlText(window, IDC_BD_LINK);
-    const auto remark = ControlText(window, IDC_BD_REMARK);
-    const auto id = GrimToolsIdFromInput(link);
-    const auto remark_utf8 = WideToUtf8(remark);
-    RequireGameClosed();
-    const auto import_button = GetDlgItem(window, IDOK);
-    EnableWindow(import_button, FALSE);
-    struct Reenable {
-        HWND control;
-        ~Reenable() {
-            if (IsWindow(control)) EnableWindow(control, TRUE);
-        }
-    } reenable{import_button};
-    WaitCursor cursor;
-    SetDlgItemTextW(window, IDC_BD_STATUS, L"正在从 GrimTools 获取 BD 数据…");
-    const auto data = FetchGrimToolsBuildData(id);
-    const auto equipment = ParseGrimToolsBuildData(data);
-    const auto summary = ImportGrimToolsRules(LocalAppData(), equipment, remark_utf8);
+constexpr UINT_PTR kPollImport = 1;
+
+void Busy(HWND window, DialogState& state, bool busy) {
+    for (int control : {IDOK, IDC_BD_LOCAL, IDC_BD_REFRESH, IDC_BD_LINK, IDC_BD_REMARK})
+        EnableWindow(GetDlgItem(window, control), !busy);
+    SetDlgItemTextW(window, IDCANCEL, busy ? L"取消导入" : L"关闭");
+    UpdateSelectionInfo(window, state);
+}
+
+void ImportBuild(HWND window, DialogState& state, bool local, Bytes verified = {}) {
+    if (state.pending.valid()) return;
+    const auto root = LocalAppData();
+    const auto remark = WideToUtf8(ControlText(window, IDC_BD_REMARK));
+    const auto file = local ? ChooseGrimToolsJson(window) : fs::path{};
+    if (local && file.empty()) return;
+    const bool online = !local && verified.empty();
+    const auto id = online ? GrimToolsIdFromInput(ControlText(window, IDC_BD_LINK)) : std::string{};
+    state.cancelled = false;
+    state.deadline = GetTickCount64() + 45000;
+    if (!SetTimer(window, kPollImport, 100, nullptr)) throw Error{L"无法启动导入进度检查。"};
+    try {
+        // 任务期间禁止替换快照。工作线程只准备数据，不访问窗口，也不写入配置。
+        state.pending = std::async(std::launch::async, [&state, root, remark, id, file, data = std::move(verified)]() mutable {
+            const auto cancelled = [&] { return state.cancelled.load() || GetTickCount64() >= state.deadline; };
+            return PrepareGrimToolsImport(root, state.snapshot, remark, [&] {
+                if (cancelled()) throw Error{L"已取消导入。"};
+                if (!data.empty()) return std::move(data);
+                return file.empty() ? FetchGrimToolsBuildData(id, cancelled) : ReadFile(file, kMaxBuildDataSize);
+            });
+        });
+    } catch (...) {
+        KillTimer(window, kPollImport);
+        throw;
+    }
+    Busy(window, state, true);
+    SetDlgItemTextW(window, IDC_BD_STATUS, online ? L"正在检查配置并获取 GrimTools 数据…" : L"正在检查 BD 数据…");
+}
+
+std::wstring Preview(const DialogState& state, const BdImportPlan& plan) {
+    const auto& summary = plan.summary;
+    const auto langEnd = plan.catalogStamp.find('|', 1);
+    std::wstring text = L"方案「" + Utf8ToWide(state.snapshot.profileName) + L"」 · 原版及资料片图鉴 " +
+                        Utf8ToWide(plan.catalogStamp.substr(1, langEnd - 1)) +
+                        L"\n读取 " + std::to_wstring(summary.equipment) + L" 件，拟新增 " +
+                        std::to_wstring(summary.added) + L" 条，重复 " + std::to_wstring(summary.duplicates) +
+                        L" 条。\n同一底材的前缀、后缀、飞升词缀任一命中即显示，紫装仅按底材。";
+    if (!state.snapshot.enabled) text += L"\n过滤总开关已关闭，请在盒子过滤页开启。";
+    if (summary.relics) text += L"\n跳过 " + std::to_wstring(summary.relics) + L" 件圣物（不参与地面过滤）。";
+    if (summary.unresolved) {
+        text += L"\n无法核对，跳过 " + std::to_wstring(summary.unresolved) + L" 项。";
+        for (std::size_t i = 0; i < std::min<std::size_t>(3, summary.skipped.size()); ++i)
+            text += L"\n" + Utf8ToWide(summary.skipped[i]).substr(0, 100);
+    }
+    const auto ids = [&](const wchar_t* title, const std::vector<std::uint64_t>& rules) {
+        if (rules.empty()) return;
+        text += L"\n" + std::wstring(title);
+        for (std::size_t i = 0; i < std::min<std::size_t>(6, rules.size()); ++i)
+            text += L" #" + std::to_wstring(rules[i]);
+        if (rules.size() > 6) text += L" 等 " + std::to_wstring(rules.size()) + L" 条";
+    };
+    ids(L"以下隐藏规则可能优先命中，目标仍会被隐藏", summary.conflicts);
+    ids(L"以下规则可能优先执行其他动作", summary.otherActions);
+    ids(L"已有相似规则已停用", summary.disabled);
+    ids(L"已有其他显示规则覆盖", summary.covered);
+    ids(L"以下规则的词缀档位集合有差异", summary.changedTiers);
+    if (!summary.changedTiers.empty()) text += L"\n旧档位仍会生效，请按编号核对后再删除旧规则。";
+    if (summary.added) text += L"\n\n将追加到精确规则末尾。首条命中后不再执行通用规则。确认写入吗？";
+    return text;
+}
+
+void PollImport(HWND window, DialogState& state) {
+    if (!state.pending.valid()) return;
+    const bool timeout = GetTickCount64() >= state.deadline;
+    if (state.pending.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+        if (timeout) SetDlgItemTextW(window, IDC_BD_STATUS, L"导入超时，等待网络操作结束。不会写入配置。");
+        return;
+    }
+    KillTimer(window, kPollImport);
+    auto finished = std::move(state.pending);
+    Busy(window, state, false);
+    if (state.closing) {
+        EndDialog(window, 0);
+        return;
+    }
+    if (state.cancelled || timeout) {
+        SetDlgItemTextW(window, IDC_BD_STATUS, timeout ? L"导入超时，未写入。" : L"已取消，未写入。");
+        return;
+    }
+    BdImportPlan plan;
+    try {
+        plan = finished.get();
+    } catch (const GrimToolsChallenge&) {
+        const auto id = GrimToolsIdFromInput(ControlText(window, IDC_BD_LINK));
+        auto data = DownloadVerifiedBuild(window, id);
+        if (data.empty()) SetDlgItemTextW(window, IDC_BD_STATUS, L"已取消验证，未写入。");
+        else ImportBuild(window, state, false, std::move(data));
+        return;
+    }
+    const auto preview = Preview(state, plan);
+    if (!plan.summary.added) {
+        MessageBoxW(window, preview.c_str(), kTitle, MB_OK | MB_ICONINFORMATION);
+        SetDlgItemTextW(window, IDC_BD_STATUS, L"没有可新增的规则，未写入。");
+        return;
+    }
+    if (MessageBoxW(window, preview.c_str(), kTitle, MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) != IDYES) {
+        SetDlgItemTextW(window, IDC_BD_STATUS, L"已取消，未写入。");
+        return;
+    }
+    ApplyGrimToolsImport(LocalAppData(), plan);
     state.suppressFilters = true;
     SetDlgItemTextW(window, IDC_BD_FILTER_ITEM, L"");
     SetDlgItemTextW(window, IDC_BD_FILTER_AFFIX, L"");
     state.suppressFilters = false;
     ReloadAll(window, state, true);
-    cursor.Restore();
-    std::wstring status = L"已读取 " + std::to_wstring(summary.equipment) + L" 件装备，";
-    if (summary.added != 0) {
-        status += L"导入 " + std::to_wstring(summary.added) + L" 条精确过滤规则";
-        if (summary.duplicates != 0) {
-            status += L"（跳过 " + std::to_wstring(summary.duplicates) + L" 条重复规则）";
-        }
-    } else {
-        status += L"没有新增精确过滤规则（" + std::to_wstring(summary.duplicates) + L" 条重复规则）";
-    }
-    status += L"。下次启动游戏时生效。";
+    auto status = L"已保存 " + std::to_wstring(plan.summary.added) + L" 条规则。";
+    if (!plan.summary.conflicts.empty()) status += L"请检查优先命中的隐藏规则。";
+    status += state.snapshot.enabled ? L"下次启动游戏时加载。" : L"请在盒子过滤页开启过滤。";
     SetDlgItemTextW(window, IDC_BD_STATUS, status.c_str());
     SetFocus(GetDlgItem(window, IDC_BD_LINK));
+}
+
+void CloseOrCancel(HWND window, DialogState& state, bool close) {
+    if (!state.pending.valid()) {
+        EndDialog(window, 0);
+        return;
+    }
+    state.closing |= close;
+    state.cancelled = true;
+    SetDlgItemTextW(window, IDC_BD_STATUS, L"已取消，不会写入配置。等待当前操作结束…");
 }
 
 void SelectAllRules(HWND window, DialogState& state) {
@@ -283,7 +376,9 @@ void SelectAllRules(HWND window, DialogState& state) {
 
 void DeleteSelected(HWND window, DialogState& state) {
     if (!state.list) return;
-    std::vector<std::size_t> selected;
+    if (state.pending.valid()) return;
+    std::vector<std::uint64_t> selected;
+    std::wstring details;
     const auto count = ListView_GetItemCount(state.list);
     for (int i = 0; i < count; ++i) {
         if ((ListView_GetItemState(state.list, i, LVIS_STATEIMAGEMASK) >> 12) != 2) continue;
@@ -291,17 +386,21 @@ void DeleteSelected(HWND window, DialogState& state) {
         item.mask = LVIF_PARAM;
         item.iItem = i;
         if (ListView_GetItem(state.list, &item)) {
-            selected.push_back(static_cast<std::size_t>(item.lParam));
+            const auto& row = state.rules.at(static_cast<std::size_t>(item.lParam));
+            if (selected.size() < 4)
+                details += L"\n" + row.status + L"  " + row.baseName + L"\n" + row.targets.substr(0, 160);
+            selected.push_back(row.id);
         }
     }
     if (selected.empty()) return;
     RequireGameClosed();
-    const auto message = L"确定删除选中的 " + std::to_wstring(selected.size()) +
-                         L" 条精确过滤规则吗？\n\n删除会立即写入盒子的过滤规则文件，无法撤销。";
+    const auto message = L"确定删除方案「" + Utf8ToWide(state.snapshot.profileName) + L"」中的 " +
+                         std::to_wstring(selected.size()) + L" 条精确规则吗？\n" + details +
+                         (selected.size() > 4 ? L"\n…" : L"") + L"\n\n确认后立即写入，无法撤销。";
     if (MessageBoxW(window, message.c_str(), kTitle, MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) != IDYES) {
         return;
     }
-    const auto removed = DeletePrecisionRules(LocalAppData(), selected);
+    const auto removed = DeletePrecisionRules(LocalAppData(), state.snapshot, selected);
     ReloadAll(window, state, false);
     SetDlgItemTextW(window, IDC_BD_STATUS,
                     (L"已删除 " + std::to_wstring(removed) + L" 条精确过滤规则。下次启动游戏时生效。").c_str());
@@ -329,8 +428,12 @@ INT_PTR CALLBACK DialogProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
             }
             break;
         }
+        case WM_TIMER:
+            if (wparam != kPollImport) return FALSE;
+            PollImport(window, *state);
+            return TRUE;
         case WM_CLOSE:
-            EndDialog(window, 0);
+            CloseOrCancel(window, *state, true);
             return TRUE;
         case WM_COMMAND:
             switch (LOWORD(wparam)) {
@@ -353,11 +456,15 @@ INT_PTR CALLBACK DialogProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
             case IDC_BD_DELETE:
                 DeleteSelected(window, *state);
                 return TRUE;
+            case IDC_BD_REFRESH:
+                if (!state->pending.valid()) ReloadAll(window, *state, false);
+                return TRUE;
+            case IDC_BD_LOCAL:
             case IDOK:
-                ImportBuild(window, *state);
+                ImportBuild(window, *state, LOWORD(wparam) == IDC_BD_LOCAL);
                 return TRUE;
             case IDCANCEL:
-                EndDialog(window, 0);
+                CloseOrCancel(window, *state, false);
                 return TRUE;
             }
             break;

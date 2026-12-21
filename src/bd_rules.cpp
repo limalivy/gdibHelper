@@ -15,7 +15,7 @@ namespace helper {
 namespace {
 constexpr auto kRulesFile = L"filter_rules.json";
 constexpr auto kCodexFile = L"codex.db";
-constexpr std::size_t kMaxRulesSize = 16 * 1024 * 1024;
+constexpr std::size_t kMaxTiers = 2048;
 constexpr std::string_view kItemsPrefix = "records/items/";
 constexpr std::string_view kUpgradedPrefix = "records/items/upgraded/";
 constexpr std::string_view kAwakenedPrefix = "records/items/awakened/";
@@ -91,27 +91,38 @@ Json ParseRulesJson(const Bytes& bytes) {
     }
 }
 
-Json LoadRulesFile(const fs::path& local_app_data, bool allow_missing) {
-    const auto path = GdibDirectory(local_app_data) / kRulesFile;
-    if (!ExistingFile(path)) {
-        if (allow_missing) return DefaultRules();
-        throw Error{L"未找到盒子保存的过滤规则文件。"};
-    }
-    const auto bytes = ReadFile(path, kMaxRulesSize);
-    ValidateFilterRules(bytes);
-    return ParseRulesJson(bytes);
+Bytes ReadRules(const fs::path& root) {
+    const auto directory = GdibDirectory(root);
+    const auto path = directory / kRulesFile;
+    if (!ExistingDirectory(directory) || !ExistingFile(path)) return {};
+    auto bytes = ReadFile(path, kMaxRulesSize);
+    // 空快照只代表文件不存在，不能将零字节文件当作首次导入。
+    if (bytes.empty()) throw Error{L"过滤规则文件为空，请先检查原配置。"};
+    return bytes;
 }
 
-void SaveRulesFile(const fs::path& local_app_data, const Json& rules) {
-    const auto directory = GdibDirectory(local_app_data);
-    if (!ExistingDirectory(directory)) {
-        fs::create_directory(directory);
-    }
-    const auto text = rules.dump(2) + "\n";
-    const Bytes bytes(text.begin(), text.end());
+void CheckOriginal(const fs::path& root, const Bytes& original) {
+    if (ReadRules(root) != original)
+        throw Error{L"过滤配置或当前方案已经改变，未写入。请刷新列表后重试。"};
+}
+
+Bytes SerializeRules(const Json& rules) {
+    auto text = rules.dump(2) + "\n";
+    if (text.size() > kMaxRulesSize) text = rules.dump();
+    if (text.size() > kMaxRulesSize) throw Error{L"保存后过滤配置将超过 16 MiB，已保留原文件。"};
+    Bytes bytes(text.begin(), text.end());
+    ValidateFilterRules(bytes);
+    return bytes;
+}
+
+// 调用者持有 OperationLock。用户确认和网络访问都在锁外完成。
+void SaveRulesFile(const fs::path& root, const Bytes& original, const Bytes& output) {
+    const auto directory = GdibDirectory(root);
     StagedFile staged(directory);
-    staged.Write(bytes);
-    if (!staged.MoveTo(directory / kRulesFile, true)) {
+    staged.Write(output);
+    RequireGameClosed();
+    CheckOriginal(root, original);
+    if (!staged.MoveTo(directory / kRulesFile, !original.empty())) {
         throw Error{WithWinError(L"无法写入盒子的过滤规则。", GetLastError())};
     }
 }
@@ -179,45 +190,24 @@ std::vector<std::string> StringArray(const Json& value) {
     return result;
 }
 
-Json NormalizeCondition(const Json& condition) {
-    Json normalized = Json::object();
-    if (!condition.is_object()) {
-        normalized["raw"] = condition;
-        return normalized;
-    }
-    normalized["kind"] = StringField(condition, "kind");
-    normalized["affixSlot"] = StringField(condition, "affixSlot");
-    normalized["statId"] = StringField(condition, "statId");
-    normalized["op"] = StringField(condition, "op");
-    normalized["value"] = condition.contains("value") ? condition["value"] : Json(0);
-    normalized["allTiers"] = condition.contains("allTiers") && condition["allTiers"].is_boolean()
-                                 ? condition["allTiers"].get<bool>()
-                                 : true;
-    Json paths = Json::array();
-    if (condition.contains("affixPaths")) {
-        for (const auto& path : StringArray(condition["affixPaths"])) paths.push_back(path);
-    }
-    normalized["affixPaths"] = std::move(paths);
-    return normalized;
+// 新规则只生成无条件或单个指定词缀。按实际参与匹配的字段比较，不比较无关的数值和名称缓存。
+bool SameConditions(const Json& existing, const Json& incoming) {
+    if (existing.size() != incoming.size()) return false;
+    if (existing.empty()) return true;
+    const auto& a = existing.front();
+    const auto& b = incoming.front();
+    return StringField(a, "kind") == "affix" &&
+           StringField(a, "affixSlot") == StringField(b, "affixSlot") &&
+           a.value("allTiers", true) == b.value("allTiers", true) &&
+           a.contains("affixPaths") && StringArray(a["affixPaths"]) == StringArray(b["affixPaths"]);
 }
 
-std::string Signature(const Json& rule) {
-    Json signature = Json::object();
-    auto base = Canonical(StringField(rule, "primaryBaseRecord"));
-    if (base.empty() && rule.contains("targetBaseRecords")) {
-        const auto targets = StringArray(rule["targetBaseRecords"]);
-        if (!targets.empty()) base = targets.front();
+bool SameAction(const Json& action) {
+    if (StringField(action, "visibility") != "show") return false;
+    for (const auto* field : {"beam", "minimap", "sound"}) {
+        if (action.contains(field) && StringField(action, field) != "keep") return false;
     }
-    signature["base"] = std::move(base);
-    signature["name"] = StringField(rule, "name");
-    Json conditions = Json::array();
-    if (rule.contains("conditions") && rule["conditions"].is_array()) {
-        for (const auto& condition : rule["conditions"]) {
-            conditions.push_back(NormalizeCondition(condition));
-        }
-    }
-    signature["conditions"] = std::move(conditions);
-    return signature.dump();
+    return true;
 }
 
 std::string ConditionSummary(const Json& condition) {
@@ -253,6 +243,11 @@ public:
     struct Entry {
         std::string name;
         std::string family;
+        std::string style;
+        std::string slot;
+        int kind = -1;
+        int grade = -1;
+        int level = 0;
         bool found = false;
     };
 
@@ -263,14 +258,26 @@ public:
             throw Error{L"无法打开盒子的图鉴缓存（codex.db）。请先启动一次盒子并等待图鉴缓存生成。"};
         }
         sqlite3_busy_timeout(database_, 2000);
-        if (sqlite3_prepare_v2(database_, "SELECT name, family FROM entry WHERE path=?", -1, &entry_, nullptr) !=
-                SQLITE_OK ||
-            sqlite3_prepare_v2(database_, "SELECT path FROM entry WHERE family=? ORDER BY path", -1, &tiers_,
-                               nullptr) != SQLITE_OK) {
+        sqlite3_stmt* meta = nullptr;
+        const bool valid = sqlite3_exec(database_, "BEGIN", nullptr, nullptr, nullptr) == SQLITE_OK &&
+            sqlite3_prepare_v2(database_, "SELECT version,stamp FROM meta", -1, &meta, nullptr) == SQLITE_OK &&
+            sqlite3_step(meta) == SQLITE_ROW && sqlite3_column_int(meta, 0) == 11;
+        if (valid) stamp = ColumnText(meta, 1);
+        const bool single = valid && sqlite3_step(meta) == SQLITE_DONE;
+        sqlite3_finalize(meta);
+        const auto lang = stamp.find('|');
+        const auto end = lang == std::string::npos ? lang : stamp.find('|', lang + 1);
+        if (!single || end == std::string::npos || end == lang + 1 || stamp.find('|', end + 1) == std::string::npos ||
+            sqlite3_prepare_v2(database_, "SELECT name,family,style,slot,kind,grade,lv FROM entry WHERE path=?",
+                               -1, &entry_, nullptr) != SQLITE_OK ||
+            sqlite3_prepare_v2(database_, "SELECT path FROM entry WHERE family=? AND kind<>0 ORDER BY lv,itemLv,path",
+                               -1, &tiers_, nullptr) != SQLITE_OK) {
             Close();
-            throw Error{L"盒子图鉴缓存 codex.db 无法读取，请先启动盒子并刷新图鉴缓存。"};
+            throw Error{L"图鉴缓存版本或来源不兼容。请在盒子图鉴页重建索引（需要版本 11）。"};
         }
     }
+
+    std::string stamp;
 
     Codex(const Codex&) = delete;
     Codex& operator=(const Codex&) = delete;
@@ -288,6 +295,11 @@ public:
         result.found = true;
         result.name = ColumnText(entry_, 0);
         result.family = ColumnText(entry_, 1);
+        result.style = ColumnText(entry_, 2);
+        result.slot = ColumnText(entry_, 3);
+        result.kind = sqlite3_column_int(entry_, 4);
+        result.grade = sqlite3_column_int(entry_, 5);
+        result.level = sqlite3_column_int(entry_, 6);
         return result;
     }
 
@@ -302,7 +314,10 @@ public:
             const auto rc = sqlite3_step(tiers_);
             if (rc == SQLITE_DONE) break;
             if (rc != SQLITE_ROW) throw Error{L"读取盒子图鉴缓存失败。"};
-            result.push_back(ColumnText(tiers_, 0));
+            auto path = Canonical(ColumnText(tiers_, 0));
+            if (path.empty() || path.size() > 512 || result.size() >= kMaxTiers)
+                throw Error{L"图鉴中的词缀档位数据异常，请重建图鉴。"};
+            result.push_back(std::move(path));
         }
         return result;
     }
@@ -337,16 +352,20 @@ private:
     sqlite3_stmt* tiers_ = nullptr;
 };
 
+std::string DisplayName(const Codex::Entry& entry, const std::string& fallback) {
+    const auto& name = entry.name.empty() ? fallback : entry.name;
+    return entry.style.empty() ? name : entry.style + " " + name;
+}
+
 Json AffixCondition(Codex& codex, const std::string& slot, const std::string& raw_path) {
     const auto path = Canonical(raw_path);
     const auto entry = codex.Find(path);
-    auto paths = entry.found && !entry.family.empty() ? codex.Tiers(entry.family) : std::vector<std::string>{};
-    for (auto& item : paths) item = Canonical(item);
-    paths.erase(std::remove_if(paths.begin(), paths.end(), [](const std::string& p) { return p.empty(); }),
-                paths.end());
-    paths.push_back(path);
-    std::sort(paths.begin(), paths.end());
-    paths.erase(std::unique(paths.begin(), paths.end()), paths.end());
+    const bool correctSlot = (slot == "prefix" && (entry.kind == 1 || entry.kind == 3)) ||
+                             (slot == "suffix" && (entry.kind == 2 || entry.kind == 4)) ||
+                             (slot == "ascendant" && entry.kind == 5);
+    if (!entry.found || !correctSlot) return nullptr;
+    auto paths = codex.Tiers(entry.family);
+    if (paths.empty()) paths.push_back(path);
 
     Json condition = Json::object();
     condition["kind"] = "affix";
@@ -383,158 +402,284 @@ Json MakeRule(const std::string& remark, const std::string& base_name, const std
     return rule;
 }
 
-void AddAwakenedOriginal(std::vector<Json>& rules, const std::string& base, const std::string& remark,
-                         Codex& codex) {
-    // 游戏里觉醒配方以 artifactName 指向觉醒装备、reagentBaseBaseName 指向原始蓝装。
-    // 助手不读取游戏 ARZ 文件；这里使用相对 DBR 路径规则并查询 GDIB 的 codex.db，
-    // 优先取 upgraded/<相对路径>，没有时取 items/<相对路径>，不依赖游戏安装目录。
-    if (std::string_view(base).rfind(kAwakenedPrefix, 0) != 0) return;
-    const auto relative = std::string_view(base).substr(kAwakenedPrefix.size());
-    auto original_path = std::string(kUpgradedPrefix) + std::string(relative);
-    auto original = codex.Find(original_path);
-    if (!original.found) {
-        original_path = std::string(kItemsPrefix) + std::string(relative);
-        original = codex.Find(original_path);
+bool IsRelic(const std::string& path, const Codex::Entry& entry) {
+    // 版本 11 的图鉴将 ItemArtifact 单独标成“圣物”，不受游戏地面装备过滤。
+    return entry.slot == "圣物" || path.find("/artifacts/") != std::string::npos;
+}
+
+// 导入和列表标识共用同一选择顺序。基础版与 upgraded 同时存在时，只标出配方所需的蓝装。
+std::string OriginalBase(Codex& codex, const std::string& relative) {
+    for (const auto root : {kUpgradedPrefix, kItemsPrefix}) {
+        const auto path = std::string(root) + relative;
+        const auto entry = codex.Find(path);
+        if (entry.found && entry.kind == 0 && entry.grade == 3 && !IsRelic(path, entry)) return path;
     }
-    if (!original.found) return;
-    rules.push_back(MakeRule(remark, original.name.empty() ? original_path : original.name, original_path,
-                             Json::array()));
+    return {};
+}
+
+void Skip(BdImportSummary& summary, std::string description) {
+    ++summary.unresolved;
+    summary.skipped.push_back(std::move(description));
 }
 
 std::vector<Json> BuildRules(const std::vector<BuildEquipment>& equipment, const std::string& remark,
-                             Codex& codex, std::size_t& equipment_count) {
+                             Codex& codex, BdImportSummary& summary) {
     std::vector<Json> rules;
+    summary.equipment = equipment.size();
     for (const auto& item : equipment) {
         const auto base = Canonical(item.item);
-        if (base.empty()) continue;
-        ++equipment_count;
         const auto entry = codex.Find(base);
-        const auto base_name = entry.name.empty() ? base : entry.name;
-        const auto prefix = Canonical(item.prefix);
-        const auto suffix = Canonical(item.suffix);
-        if (prefix.empty() && suffix.empty()) {
-            rules.push_back(MakeRule(remark, base_name, base, Json::array()));
+        if (item.slot == "relic" || IsRelic(base, entry)) {
+            ++summary.relics;
+            continue;
+        }
+        if (!entry.found || entry.kind != 0) {
+            Skip(summary, item.slot + " 未找到底材 " + base);
+            continue;
+        }
+        const auto name = DisplayName(entry, base);
+        // 先核对全部指定词缀，避免异常输入被降级为无条件规则。紫装按约定只匹配底材。
+        Json prefix, suffix, ascendant;
+        if (!item.prefix.empty()) prefix = AffixCondition(codex, "prefix", item.prefix);
+        if (!item.suffix.empty()) suffix = AffixCondition(codex, "suffix", item.suffix);
+        if (!item.ascendedAffix.empty()) ascendant = AffixCondition(codex, "ascendant", item.ascendedAffix);
+        if ((!item.prefix.empty() && prefix.is_null()) || (!item.suffix.empty() && suffix.is_null()) ||
+            (!item.ascendedAffix.empty() && ascendant.is_null())) {
+            Skip(summary, item.slot + " 词缀缺失或槽位不符 " + name);
+            continue;
+        }
+        if (entry.grade == 4 || (prefix.is_null() && suffix.is_null() && ascendant.is_null())) {
+            rules.push_back(MakeRule(remark, name, base, Json::array()));
         } else {
-            if (!prefix.empty()) {
-                Json conditions = Json::array();
-                conditions.push_back(AffixCondition(codex, "prefix", prefix));
-                rules.push_back(MakeRule(remark, base_name, base, std::move(conditions)));
-            }
-            if (!suffix.empty()) {
-                Json conditions = Json::array();
-                conditions.push_back(AffixCondition(codex, "suffix", suffix));
-                rules.push_back(MakeRule(remark, base_name, base, std::move(conditions)));
+            for (const auto* condition : {&prefix, &suffix, &ascendant}) {
+                if (!condition->is_null()) rules.push_back(MakeRule(remark, name, base, Json::array({*condition})));
             }
         }
-        AddAwakenedOriginal(rules, base, remark, codex);
+        if (base.rfind(kAwakenedPrefix, 0) != 0) continue;
+        const auto relative = base.substr(kAwakenedPrefix.size());
+        const auto path = OriginalBase(codex, relative);
+        if (path.empty()) Skip(summary, "未找到觉醒装备的原版蓝装 " + name);
+        else rules.push_back(MakeRule(remark, DisplayName(codex.Find(path), path), path, Json::array()));
     }
     return rules;
 }
+
+std::vector<std::string> Targets(const Json& rule) {
+    std::vector<std::string> paths;
+    if (rule.contains("targetBaseRecords")) paths = StringArray(rule["targetBaseRecords"]);
+    const auto primary = Canonical(StringField(rule, "primaryBaseRecord"));
+    if (paths.empty() && !primary.empty()) paths.push_back(primary);
+    return paths;
 }
 
-BdImportSummary ImportGrimToolsRules(const fs::path& local_app_data,
-                                     const std::vector<BuildEquipment>& equipment,
-                                     const std::string& remark) {
-    RequireGameClosed();
-    const OperationLock operation;
-    bool has_item = false;
-    for (const auto& item : equipment) {
-        if (!Canonical(item.item).empty()) {
-            has_item = true;
-            break;
+void RecordId(std::vector<std::uint64_t>& ids, std::uint64_t id) {
+    if (std::find(ids.begin(), ids.end(), id) == ids.end()) ids.push_back(id);
+}
+
+// GDIB 先查首条路径所属的族，再回退到旧版保存的族名。比较集合时不能改变首路径。
+std::string Family(Codex& codex, const std::string& path, const Json& rule, const char* fallback) {
+    const auto family = codex.Find(path).family;
+    return family.empty() ? StringField(rule, fallback) : family;
+}
+
+// 只排除能确定互斥的同槽位条件。隐藏规则还可能要求另一槽或数值属性，保留潜在冲突提示。
+bool MayOverlap(const Json& existing, const Json& incoming, Codex& codex) {
+    if (incoming.empty()) return true;
+    const auto& target = incoming.front();
+    const auto paths = StringArray(target["affixPaths"]);
+    for (const auto& cond : existing) {
+        if (StringField(cond, "kind") != "affix" ||
+            StringField(cond, "affixSlot") != StringField(target, "affixSlot") ||
+            !cond.contains("affixPaths")) continue;
+        const auto other = StringArray(cond["affixPaths"]);
+        if (std::any_of(other.begin(), other.end(), [&](const auto& path) {
+                return std::binary_search(paths.begin(), paths.end(), path);
+            })) continue;
+        if (!cond.value("allTiers", true)) return false;
+        const auto& raw = cond["affixPaths"];
+        const auto anchor = raw.empty() ? std::string{} : Canonical(raw.front().get<std::string>());
+        const auto family = Family(codex, anchor, cond, "affixFamily");
+        if (family.empty() || family != codex.Find(paths.front()).family) return false;
+    }
+    return true;
+}
+
+bool AlreadyPresent(const Json& precision, const Json& incoming, Codex& codex, BdImportSummary& summary) {
+    const auto base = StringField(incoming, "primaryBaseRecord");
+    const auto family = codex.Find(base).family;
+    for (const auto& old : precision) {
+        const auto targets = Targets(old);
+        const bool all = old.value("allTiers", false);
+        auto primary = Canonical(StringField(old, "primaryBaseRecord"));
+        if (primary.empty() && !targets.empty()) primary = Canonical(old["targetBaseRecords"].front().get<std::string>());
+        if (std::find(targets.begin(), targets.end(), base) == targets.end() &&
+            !(all && !family.empty() && Family(codex, primary, old, "baseFamily") == family)) continue;
+
+        const auto id = UIntField(old, "id", 0);
+        const auto& conditions = old["conditions"];
+        const auto& requested = incoming["conditions"];
+        const bool same = SameConditions(conditions, requested);
+        if (!old.at("enabled").get<bool>()) {
+            if (same) RecordId(summary.disabled, id);
+            continue;
         }
+        const auto& action = old["action"];
+        if (!SameAction(action)) {
+            if (MayOverlap(conditions, requested, codex)) {
+                auto& ids = StringField(action, "visibility") == "hide" ? summary.conflicts : summary.otherActions;
+                RecordId(ids, id);
+            }
+            continue;
+        }
+        if (same) {
+            if (!all && targets.size() == 1 && primary == base &&
+                StringField(old, "name") == StringField(incoming, "name")) return true;
+            RecordId(summary.covered, id);
+        } else if (conditions.empty()) {
+            RecordId(summary.covered, id);
+        }
+        if (!same && conditions.size() == 1 && requested.size() == 1 &&
+            StringField(conditions.front(), "kind") == "affix" &&
+            StringField(conditions.front(), "affixSlot") == StringField(requested.front(), "affixSlot") &&
+            MayOverlap(conditions, requested, codex)) RecordId(summary.changedTiers, id);
     }
-    if (!has_item) {
-        throw Error{L"该 BD 中没有可导入的装备。"};
+    return false;
+}
+
+void CheckCatalog(const Codex& codex, const std::string& stamp) {
+    if (codex.stamp.front() != '|')
+        throw Error{L"当前图鉴来自 Mod。请在盒子图鉴页切回“原版及资料片”并重建索引。"};
+    if (stamp != codex.stamp)
+        throw Error{L"图鉴来源已经改变，未写入。请重试。"};
+}
+}
+
+BdImportPlan PrepareGrimToolsImport(const fs::path& root, const PrecisionRuleList& list,
+                                    const std::string& remark, const std::function<Bytes()>& fetch) {
+    RequireGameClosed();
+    if (remark.size() > 127) throw Error{L"备注超过盒子可编辑的 127 个 UTF-8 字节，请缩短备注。"};
+    CheckOriginal(root, list.original);
+    const auto path = GdibDirectory(root) / kCodexFile;
+    if (!ExistingFile(path))
+        throw Error{L"未找到 codex.db。请在游戏中按 F8 打开图鉴，等待索引生成后退出游戏。"};
+    BdImportPlan plan;
+    {
+        Codex codex(path);
+        plan.catalogStamp = codex.stamp;
+        CheckCatalog(codex, plan.catalogStamp);
     }
-    const auto directory = GdibDirectory(local_app_data);
-    const auto codex_path = directory / kCodexFile;
-    if (!ExistingFile(codex_path)) {
-        throw Error{L"未找到盒子的图鉴缓存（codex.db）。请先启动一次盒子并等待图鉴缓存生成后再导入。"};
-    }
-    Json rules = LoadRulesFile(local_app_data, true);
+    const auto equipment = ParseGrimToolsBuildData(fetch());
+    if (equipment.empty()) throw Error{L"该 BD 中没有可导入的装备。"};
+    CheckOriginal(root, list.original);
+    auto rules = list.original.empty() ? DefaultRules() : ParseRulesJson(list.original);
     auto* profile = ActiveProfile(rules);
-    std::set<std::string> seen;
-    if (profile->contains("precisionRules") && (*profile)["precisionRules"].is_array()) {
-        for (const auto& rule : (*profile)["precisionRules"]) seen.insert(Signature(rule));
-    }
-    Codex codex(codex_path);
+    if (StringField(*profile, "id") != list.profileId) throw Error{L"方案已经改变，请刷新列表。"};
+    auto& precision = (*profile)["precisionRules"];
+    Codex codex(path);
+    CheckCatalog(codex, plan.catalogStamp);
     auto next_id = NextRuleId(rules);
-    BdImportSummary summary;
-    auto generated = BuildRules(equipment, remark, codex, summary.equipment);
+    auto& summary = plan.summary;
+    auto generated = BuildRules(equipment, remark, codex, summary);
     for (auto& rule : generated) {
-        const auto signature = Signature(rule);
-        if (!seen.insert(signature).second) {
+        if (AlreadyPresent(precision, rule, codex, summary)) {
             ++summary.duplicates;
             continue;
         }
+        if (next_id >= kMaxRuleId) throw Error{L"可分配的过滤规则编号不足，未写入。"};
         rule["id"] = next_id++;
-        (*profile)["precisionRules"].push_back(std::move(rule));
+        precision.push_back(std::move(rule));
         ++summary.added;
     }
     if (summary.added != 0) {
         rules["nextRuleId"] = next_id;
-        SaveRulesFile(local_app_data, rules);
+        plan.original = list.original;
+        plan.output = SerializeRules(rules);
     }
-    return summary;
+    return plan;
 }
 
-std::vector<PrecisionRuleView> LoadPrecisionRuleViews(const fs::path& local_app_data) {
-    std::vector<PrecisionRuleView> views;
-    const auto rules_path = GdibDirectory(local_app_data) / kRulesFile;
-    if (!ExistingFile(rules_path)) return views;
-    auto rules = LoadRulesFile(local_app_data, false);
+void ApplyGrimToolsImport(const fs::path& root, const BdImportPlan& plan) {
+    if (plan.output.empty()) return;
+    const OperationLock operation;
+    RequireGameClosed();
+    CheckOriginal(root, plan.original);
+    Codex codex(GdibDirectory(root) / kCodexFile);
+    CheckCatalog(codex, plan.catalogStamp);
+    ValidateFilterRules(plan.output);
+    SaveRulesFile(root, plan.original, plan.output);
+}
+
+PrecisionRuleList LoadPrecisionRules(const fs::path& root) {
+    PrecisionRuleList list;
+    list.original = ReadRules(root);
+    if (!list.original.empty()) ValidateFilterRules(list.original);
+    auto rules = list.original.empty() ? DefaultRules() : ParseRulesJson(list.original);
     auto* profile = ActiveProfile(rules);
-    if (!profile->contains("precisionRules") || !(*profile)["precisionRules"].is_array()) {
-        throw Error{L"过滤规则文件缺少精确规则列表。"};
+    list.profileId = StringField(*profile, "id");
+    list.profileName = StringField(*profile, "name");
+    list.enabled = rules.at("enabled").get<bool>();
+    std::optional<Codex> codex;
+    try {
+        const auto path = GdibDirectory(root) / kCodexFile;
+        if (ExistingFile(path)) codex.emplace(path);
+        if (codex && codex->stamp.front() != '|') codex.reset();
+    } catch (const Error&) {
+        // 缓存不可用时仍允许核对路径和删除已有规则。
     }
-    const auto& precision = (*profile)["precisionRules"];
-    for (std::size_t index = 0; index < precision.size(); ++index) {
-        const auto& rule = precision[index];
-        if (!rule.is_object()) continue;
+    for (const auto& rule : (*profile)["precisionRules"]) {
         PrecisionRuleView view;
-        view.index = index;
-        auto base_record = Canonical(StringField(rule, "primaryBaseRecord"));
-        if (base_record.empty() && rule.contains("targetBaseRecords")) {
-            const auto targets = StringArray(rule["targetBaseRecords"]);
-            if (!targets.empty()) base_record = targets.front();
+        view.id = UIntField(rule, "id", 0);
+        auto base = Canonical(StringField(rule, "primaryBaseRecord"));
+        const auto paths = Targets(rule);
+        if (base.empty() && !paths.empty()) base = paths.front();
+        auto entry = codex ? codex->Find(base) : Codex::Entry{};
+        view.baseName = DisplayName(entry, StringField(rule, "baseName"));
+        if (view.baseName.empty()) view.baseName = base.empty() ? "未知装备" : base;
+        if (base.rfind(kAwakenedPrefix, 0) == 0) view.baseName = "[觉醒版] " + view.baseName;
+        else if (codex && entry.grade == 3 && base.rfind(kItemsPrefix, 0) == 0) {
+            const auto start = base.rfind(kUpgradedPrefix, 0) == 0 ? kUpgradedPrefix.size() : kItemsPrefix.size();
+            const auto relative = base.substr(start);
+            if (codex->Find(std::string(kAwakenedPrefix) + relative).found && OriginalBase(*codex, relative) == base)
+                view.baseName = "[原版] " + view.baseName;
         }
-        view.baseName = StringField(rule, "baseName");
-        if (view.baseName.empty()) view.baseName = base_record;
-        if (view.baseName.empty()) view.baseName = "未知装备";
+        if (entry.level > 0) view.baseName += " Lv" + std::to_string(entry.level);
+        for (const auto& path : paths) {
+            if (!view.targets.empty()) view.targets += " | ";
+            view.targets += path;
+        }
+        const auto vis = StringField(rule["action"], "visibility");
+        view.status = "#" + std::to_string(view.id) + (rule["enabled"].get<bool>() ? " " : " 已停用 ");
+        view.status += vis == "hide" ? "隐藏" : vis == "show" ? "显示" : "原版";
+        view.status += rule.value("allTiers", false) ? " 全档" : " " + std::to_string(paths.size()) + "档";
         view.remark = StringField(rule, "name");
-        if (rule.contains("conditions") && rule["conditions"].is_array()) {
-            for (const auto& condition : rule["conditions"]) {
-                if (!view.affixes.empty()) view.affixes += " 且 ";
-                view.affixes += ConditionSummary(condition);
-            }
+        for (const auto& condition : rule["conditions"]) {
+            if (!view.affixes.empty()) view.affixes += " 且 ";
+            view.affixes += ConditionSummary(condition);
         }
         if (view.affixes.empty()) view.affixes = "无词缀要求";
-        views.push_back(std::move(view));
+        list.rules.push_back(std::move(view));
     }
-    return views;
+    return list;
 }
 
-std::size_t DeletePrecisionRules(const fs::path& local_app_data, const std::vector<std::size_t>& indexes) {
-    if (indexes.empty()) return 0;
-    RequireGameClosed();
+std::size_t DeletePrecisionRules(const fs::path& root, const PrecisionRuleList& list,
+                                 const std::vector<std::uint64_t>& ids) {
+    if (ids.empty()) return 0;
     const OperationLock operation;
-    auto rules = LoadRulesFile(local_app_data, false);
+    RequireGameClosed();
+    CheckOriginal(root, list.original);
+    auto rules = ParseRulesJson(list.original);
     auto* profile = ActiveProfile(rules);
-    if (!profile->contains("precisionRules") || !(*profile)["precisionRules"].is_array()) {
-        throw Error{L"过滤规则文件缺少精确规则列表。"};
-    }
+    if (StringField(*profile, "id") != list.profileId) throw Error{L"方案已经改变，请刷新列表。"};
     auto& precision = (*profile)["precisionRules"];
-    auto unique = indexes;
-    std::sort(unique.begin(), unique.end());
-    unique.erase(std::unique(unique.begin(), unique.end()), unique.end());
-    if (!unique.empty() && unique.back() >= precision.size()) {
+    std::set<std::uint64_t> selected(ids.begin(), ids.end());
+    auto end = std::remove_if(precision.begin(), precision.end(), [&](const auto& rule) {
+        return selected.count(UIntField(rule, "id", 0)) != 0;
+    });
+    if (static_cast<std::size_t>(precision.end() - end) != selected.size())
         throw Error{L"要删除的精确规则已不存在，请刷新列表后重试。"};
-    }
-    for (auto it = unique.rbegin(); it != unique.rend(); ++it) {
-        precision.erase(*it);
-    }
-    SaveRulesFile(local_app_data, rules);
-    return unique.size();
+    precision.erase(end, precision.end());
+    SaveRulesFile(root, list.original, SerializeRules(rules));
+    return selected.size();
 }
 }
