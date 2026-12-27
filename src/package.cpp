@@ -39,7 +39,8 @@ public:
             const bool inner_zip = entry.size() > 4 && entry.substr(entry.size() - 4) == ".zip" &&
                                    entry.find_first_of("/\\:") == entry.npos && entry.find('\0') == entry.npos;
             if (inner_zip || entry == "GDIA.dll" || entry == "GDIB.dll" ||
-                entry == "winmm.dll" || entry == "game-version.json") {
+                entry == "d3dcompiler_43.dll" || entry == "winmm.dll" || entry == "psapi.dll" ||
+                entry == "game-version.json") {
                 if (!entries.emplace(entry, index).second) {
                     throw Error{L"ZIP 中的安装条目重复。"};
                 }
@@ -94,17 +95,17 @@ Package ReadArchive(const Bytes& bytes, bool allow_wrapper) {
         entries.begin()->first.substr(entries.begin()->first.size() - 4) == ".zip") {
         return ReadArchive(zip.Extract(entries.begin()->second, kMaxArchiveSize), false);
     }
-    const auto gdia = entries.find("GDIA.dll");
     const auto gdib = entries.find("GDIB.dll");
-    const auto proxy = entries.find("winmm.dll");
+    const auto proxy = entries.find("d3dcompiler_43.dll");
     const auto manifest = entries.find("game-version.json");
-    if ((gdia == entries.end()) == (gdib == entries.end()) || proxy == entries.end() || manifest == entries.end()) {
-        throw Error{L"安装包需要包含盒子或 GDIA 的主 DLL、winmm.dll 和 game-version.json。"};
+    if (entries.count("GDIA.dll") || entries.count("winmm.dll") || entries.count("psapi.dll")) {
+        throw Error{L"不支持旧版或混合安装包。请选择使用 d3dcompiler_43.dll 的新版 GDIB 包。"};
+    }
+    if (gdib == entries.end() || proxy == entries.end() || manifest == entries.end()) {
+        throw Error{L"安装包需要包含 GDIB.dll、d3dcompiler_43.dll 和 game-version.json。"};
     }
     const auto manifest_bytes = zip.Extract(manifest->second, 64 * 1024);
-    const auto edition = gdib != entries.end() ? Edition::gdib : Edition::gdia;
     Package package{};
-    package.edition = edition;
     try {
         const auto json = Json::parse(manifest_bytes, [](int depth, Json::parse_event_t, Json&) {
             if (depth > 8) {
@@ -124,10 +125,10 @@ Package ReadArchive(const Bytes& bytes, bool allow_wrapper) {
     } catch (const Json::exception&) {
         throw Error{L"无法读取 game-version.json，请使用完整的官方安装包。"};
     }
-    package.payload = zip.Extract((edition == Edition::gdib ? gdib : gdia)->second, kMaxDllSize);
+    package.payload = zip.Extract(gdib->second, kMaxDllSize);
     package.proxy = zip.Extract(proxy->second, kMaxDllSize);
-    if (!IsX64Dll(package.payload) || ProxyEdition(package.proxy) != edition) {
-        throw Error{L"安装包中的 DLL 架构或 winmm.dll 归属与包类型不符。"};
+    if (!IsX64Dll(package.payload) || IdentifyProxy(package.proxy) != ProxyKind::gdibD3dCompiler) {
+        throw Error{L"安装包中的 DLL 架构或 d3dcompiler_43.dll 代理归属不符。请使用官方 x64 安装包。"};
     }
     return package;
 }

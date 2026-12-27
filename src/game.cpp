@@ -9,7 +9,7 @@ namespace {
 constexpr auto kSteamManifest = L"appmanifest_219990.acf";
 
 // Steam 的 VDF 使用带引号的键值和花括号，路径中的反斜杠会被转义。
-std::vector<std::string> ReadVdfValues(const fs::path& path, std::string_view wanted) {
+std::vector<std::string> ReadVdfValues(const fs::path& path, std::string_view wanted, int wanted_depth = -1) {
     Bytes bytes;
     try {
         bytes = ReadFile(path, 2 * 1024 * 1024);
@@ -19,10 +19,13 @@ std::vector<std::string> ReadVdfValues(const fs::path& path, std::string_view wa
     const std::string text(bytes.begin(), bytes.end());
     std::vector<std::string> values;
     std::optional<std::string> key;
+    int depth = 0;
     std::size_t i = 0;
     while (i < text.size()) {
         const auto c = text[i++];
         if (c == '{' || c == '}') {
+            depth += c == '{' ? 1 : -1;
+            if (depth < 0) return {};
             key.reset();
         } else if (c == '/' && i < text.size() && text[i] == '/') {
             const auto newline = text.find('\n', i);
@@ -43,7 +46,7 @@ std::vector<std::string> ReadVdfValues(const fs::path& path, std::string_view wa
             if (!key) {
                 key = std::move(token);
             } else {
-                if (*key == wanted) {
+                if (*key == wanted && (wanted_depth < 0 || depth == wanted_depth)) {
                     values.push_back(std::move(token));
                 }
                 key.reset();
@@ -63,7 +66,7 @@ fs::path ReadSteamRoot(HKEY hive, const wchar_t* subkey, const wchar_t* name, DW
 }
 
 fs::path GameFromManifest(const fs::path& manifest) {
-    const auto names = ReadVdfValues(manifest, "installdir");
+    const auto names = ReadVdfValues(manifest, "installdir", 1);
     if (names.size() != 1 || names.front().empty() || names.front() == "." || names.front() == ".." ||
         names.front().find_first_of("/\\:") != std::string::npos) {
         return {};
@@ -85,7 +88,8 @@ std::optional<std::uint64_t> SteamBuild(const fs::path& directory) {
     if (installed.empty() || !fs::equivalent(directory, installed, error)) {
         return std::nullopt;
     }
-    const auto builds = ReadVdfValues(manifest, "buildid");
+    // 清单的嵌套区段可能也有 buildid，只使用 AppState 直接记录的游戏构建号。
+    const auto builds = ReadVdfValues(manifest, "buildid", 1);
     if (builds.size() == 1) {
         std::uint64_t build = 0;
         const auto& text = builds.front();
@@ -128,7 +132,7 @@ bool SameFingerprint(const Fingerprint& a, const Fingerprint& b) {
 std::wstring FingerprintText(const Fingerprint& fingerprint) {
     wchar_t timestamp[11]{};
     swprintf_s(timestamp, L"0x%08X", fingerprint.timestamp);
-    return std::to_wstring(fingerprint.size) + L" 字节 / " + timestamp;
+    return std::to_wstring(fingerprint.size) + L" 字节  ·  PE 时间戳 " + timestamp;
 }
 }
 
@@ -167,7 +171,7 @@ std::wstring GameVersionText(const Game& game, const Package* package) {
     std::wstring text = L"显示版本未知（x64）";
     if (!game.version.empty()) {
         text = L"v" + game.version + L"（x64）";
-    } else if (package && CompatibilityIssues(game, *package).empty()) {
+    } else if (package && MatchesBaseline(game, *package)) {
         text = L"v" + package->version + L"（x64，按模块指纹识别）";
     }
     if (game.steam_build) {
@@ -176,21 +180,13 @@ std::wstring GameVersionText(const Game& game, const Package* package) {
     return text;
 }
 
-std::vector<std::wstring> CompatibilityIssues(const Game& game, const Package& package) {
-    std::vector<std::wstring> issues;
-    if (!game.version.empty() && game.version != package.version) {
-        issues.push_back(L"游戏为 v" + game.version + L"，安装包适配 v" + package.version + L"。");
-    }
-    if (game.steam_build && game.steam_build != package.steam_build) {
-        issues.push_back(L"Steam 构建号：游戏 " + std::to_wstring(*game.steam_build) +
-                         L"，安装包 " + std::to_wstring(package.steam_build) + L"。");
-    }
-    if (!SameFingerprint(game.game, package.game)) {
-        issues.push_back(L"Game.dll：游戏 " + FingerprintText(game.game) + L"，安装包 " + FingerprintText(package.game));
-    }
-    if (!SameFingerprint(game.engine, package.engine)) {
-        issues.push_back(L"Engine.dll：游戏 " + FingerprintText(game.engine) + L"，安装包 " + FingerprintText(package.engine));
-    }
-    return issues;
+std::wstring GameFingerprintText(const Game& game) {
+    return L"Game.dll：" + FingerprintText(game.game) + L"\r\nEngine.dll：" + FingerprintText(game.engine);
+}
+
+bool MatchesBaseline(const Game& game, const Package& package) {
+    return (game.version.empty() || game.version == package.version) &&
+           (!game.steam_build || game.steam_build == package.steam_build) &&
+           SameFingerprint(game.game, package.game) && SameFingerprint(game.engine, package.engine);
 }
 }

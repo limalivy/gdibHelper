@@ -20,14 +20,11 @@ T At(const Bytes& bytes, std::size_t offset) {
 bool Contains(const Bytes& bytes, std::string_view marker) {
     return std::search(bytes.begin(), bytes.end(), marker.begin(), marker.end()) != bytes.end();
 }
-}
 
-const wchar_t* EditionName(Edition edition) {
-    return edition == Edition::gdib ? L"GDIB" : L"GDIA";
+bool Contains(const Bytes& bytes, std::wstring_view marker) {
+    return Contains(bytes, std::string_view(reinterpret_cast<const char*>(marker.data()),
+                                            marker.size() * sizeof(wchar_t)));
 }
-
-const wchar_t* EditionLabel(Edition edition) {
-    return edition == Edition::gdib ? L"盒子" : L"GDIA";
 }
 
 Bytes ReadFile(const fs::path& path, std::size_t limit) {
@@ -75,16 +72,22 @@ Fingerprint ReadFingerprint(const Bytes& bytes) {
     return {bytes.size(), header.TimeDateStamp};
 }
 
-std::optional<Edition> ProxyEdition(const Bytes& bytes) {
-    if (IsX64Dll(bytes)) {
-        if (Contains(bytes, "GDIB_WINMM_PROXY_V1")) {
-            return Edition::gdib;
-        }
-        if (Contains(bytes, "gdia_proxy.log") || Contains(bytes, "GDIA.dll")) {
-            return Edition::gdia;
-        }
+ProxyKind IdentifyProxy(const Bytes& bytes) {
+    if (!IsX64Dll(bytes)) {
+        return ProxyKind::unknown;
     }
-    return std::nullopt;
+    const bool current = Contains(bytes, "GDIB_D3DCOMPILER43_PROXY_V1");
+    const bool winmm = Contains(bytes, "GDIB_WINMM_PROXY_V1");
+    if (current && winmm) return ProxyKind::unknown;
+    if (current) return ProxyKind::gdibD3dCompiler;
+    if (winmm) return ProxyKind::gdibWinmm;
+    // 旧 GDIA 代理没有专用标记。日志名、环境变量和诊断文案必须同时存在。
+    if ((Contains(bytes, "gdia_proxy.log") || Contains(bytes, L"gdia_proxy.log")) &&
+        (Contains(bytes, "GDIA_DLL") || Contains(bytes, L"GDIA_DLL")) &&
+        (Contains(bytes, "[proxy] GDIA.dll not found") || Contains(bytes, "[proxy] LoadLibrary"))) {
+        return ProxyKind::gdiaWinmm;
+    }
+    return ProxyKind::unknown;
 }
 
 bool IsDottedVersion(std::string_view version) {

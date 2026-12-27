@@ -55,16 +55,8 @@ fs::path GdibDirectory(const fs::path& local_app_data) {
 }
 
 namespace {
-void CheckTarget(const fs::path& proxy, const fs::path& local_app_data, Edition edition) {
-    const auto has_proxy = ExistingFile(proxy);
-    const auto proxy_edition = has_proxy ? ProxyEdition(ReadFile(proxy, kMaxDllSize)) : std::nullopt;
-    if (edition == Edition::gdia &&
-        (proxy_edition == Edition::gdib || ExistingFile(local_app_data / L"GDIB" / L"GDIB.dll"))) {
-        throw Error{L"已检测到盒子安装，禁止降级到 GDIA。请选择盒子安装包。"};
-    }
-    if (has_proxy && !proxy_edition) {
-        throw Error{L"x64\\winmm.dll 由未知或第三方组件提供，安装已停止。"};
-    }
+bool MatchesProxy(const fs::path& path, ProxyKind kind) {
+    return ExistingFile(path) && IdentifyProxy(ReadFile(path, kMaxDllSize)) == kind;
 }
 }
 
@@ -166,17 +158,29 @@ void RequireGameClosed() {
     }
 }
 
-void CheckInstallTarget(const fs::path& game_directory, Edition edition) {
-    CheckTarget(game_directory / L"x64" / L"winmm.dll", LocalAppData(), edition);
+bool CheckInstallTarget(const fs::path& game_directory) {
+    const auto x64 = game_directory / L"x64";
+    if (game_directory.empty() || !ExistingDirectory(x64) || !ExistingFile(x64 / kGameExe)) {
+        throw Error{L"请选择包含 x64 游戏文件的 Grim Dawn 安装目录。"};
+    }
+    const auto proxy = x64 / kGdibProxy;
+    if (!ExistingFile(proxy)) return false;
+    if (IdentifyProxy(ReadFile(proxy, kMaxDllSize)) != ProxyKind::gdibD3dCompiler) {
+        throw Error{L"x64\\d3dcompiler_43.dll 由未知或第三方组件提供，安装已停止。"};
+    }
+    return true;
 }
 
-void DeployFiles(const fs::path& game_directory, const fs::path& local_app_data, const Package& package) {
-    const std::wstring edition = EditionName(package.edition);
-    const auto directory = local_app_data / edition;
-    const auto payload = directory / (edition + L".dll");
-    const auto proxy = game_directory / L"x64" / L"winmm.dll";
-    CheckTarget(proxy, local_app_data, package.edition);
-    const bool old_payload = ExistingFile(payload);
+void InstallPackage(const fs::path& game_directory, const fs::path& local_app_data, const Package& package) {
+    const OperationLock lock;
+    // 再次核对游戏目录和 x64 模块。游戏版本、构建号与指纹只用于界面提示。
+    ReadGame(game_directory);
+    RequireGameClosed();
+    const auto directory = local_app_data / L"GDIB";
+    const auto payload = directory / L"GDIB.dll";
+    const auto proxy = game_directory / L"x64" / kGdibProxy;
+    const bool old_proxy = CheckInstallTarget(game_directory);
+    const bool old_payload = ExistingDirectory(directory) && ExistingFile(payload);
     std::error_code error;
     fs::create_directories(directory, error);
     if (error) {
@@ -191,32 +195,39 @@ void DeployFiles(const fs::path& game_directory, const fs::path& local_app_data,
     if (old_payload) {
         backup.Write(ReadFile(payload, kMaxDllSize));
     }
-    if (!staged_payload.MoveTo(payload)) {
-        throw Error{WithWinError(L"无法替换主 DLL。", GetLastError())};
-    }
-    if (!staged_proxy.MoveTo(proxy)) {
-        const auto code = GetLastError();
-        const bool recovered = old_payload ? backup.MoveTo(payload) : DeleteFileW(payload.c_str()) != 0;
-        std::wstring message = L"无法替换 winmm.dll。";
-        if (recovered) {
-            message += L"已恢复安装前的 DLL。";
-        } else if (old_payload) {
-            message += L"自动恢复失败，原 DLL 备份在：\n" + backup.Preserve().wstring();
-        } else {
-            message += L"无法撤销新写入的文件：\n" + payload.wstring();
-        }
-        throw Error{WithWinError(std::move(message), code)};
-    }
-}
 
-void InstallPackage(const fs::path& game_directory, const Package& package) {
-    const OperationLock lock;
-    const auto issues = CompatibilityIssues(ReadGame(game_directory), package);
-    if (!issues.empty()) {
-        throw Error{L"安装前的版本复核未通过。\n" + issues.front()};
+    // 新文件全部就绪后再清理旧代理，任一替换失败时恢复原来的组合。
+    const auto winmm = proxy.parent_path() / L"winmm.dll";
+    StagedFile winmm_backup(proxy.parent_path());
+    bool removed_winmm = false;
+    if (ExistingFile(winmm)) {
+        const auto bytes = ReadFile(winmm, kMaxDllSize);
+        const auto kind = IdentifyProxy(bytes);
+        if (kind == ProxyKind::gdibWinmm || kind == ProxyKind::gdiaWinmm) {
+            winmm_backup.Write(bytes);
+            if (!DeleteFileW(winmm.c_str())) {
+                throw Error{WithWinError(L"无法删除旧版 winmm.dll，安装已停止。", GetLastError())};
+            }
+            removed_winmm = true;
+        }
     }
-    RequireGameClosed();
-    DeployFiles(game_directory, LocalAppData(), package);
+    const bool installed_payload = staged_payload.MoveTo(payload, old_payload);
+    if (installed_payload && staged_proxy.MoveTo(proxy, old_proxy)) {
+        return;
+    }
+    const auto code = GetLastError();
+    std::wstring recovery;
+    if (installed_payload && old_payload && !backup.MoveTo(payload)) {
+        recovery += L"\n原主 DLL 恢复失败，备份在：" + backup.Preserve().wstring();
+    } else if (installed_payload && !old_payload && !DeleteFileW(payload.c_str())) {
+        recovery += L"\n无法撤销新写入的文件：" + payload.wstring();
+    }
+    if (removed_winmm && !winmm_backup.MoveTo(winmm, false)) {
+        recovery += L"\nwinmm.dll 恢复失败，备份在：" + winmm_backup.Preserve().wstring();
+    }
+    const auto failed = installed_payload ? proxy.filename() : payload.filename();
+    throw Error{WithWinError(L"无法替换 " + failed.wstring() + L"。" +
+                             (recovery.empty() ? L"已恢复安装前的 DLL。" : recovery), code)};
 }
 
 bool UninstallGdib(const fs::path& game_directory, const fs::path& local_app_data, bool keep_data) {
@@ -227,8 +238,11 @@ bool UninstallGdib(const fs::path& game_directory, const fs::path& local_app_dat
         throw Error{L"请选择包含 x64 游戏文件的 Grim Dawn 安装目录。"};
     }
 
-    const auto proxy = fs::canonical(game_directory / L"x64") / L"winmm.dll";
-    const bool remove_proxy = ExistingFile(proxy) && ProxyEdition(ReadFile(proxy, kMaxDllSize)) == Edition::gdib;
+    const auto x64 = fs::canonical(game_directory / L"x64");
+    const auto proxy = x64 / kGdibProxy;
+    const auto winmm = x64 / L"winmm.dll";
+    const bool remove_proxy = MatchesProxy(proxy, ProxyKind::gdibD3dCompiler);
+    const bool remove_winmm = MatchesProxy(winmm, ProxyKind::gdibWinmm);
     const auto directory = GdibDirectory(local_app_data);
     const bool has_directory = ExistingDirectory(directory);
     const auto payload = directory / L"GDIB.dll";
@@ -252,6 +266,9 @@ bool UninstallGdib(const fs::path& game_directory, const fs::path& local_app_dat
     // 先停用代理。后续文件若被占用，可以释放后再次卸载。
     RequireGameClosed();
     if (remove_proxy && !DeleteFileW(proxy.c_str())) {
+        throw Error{WithWinError(L"无法移除盒子的 d3dcompiler_43.dll。", GetLastError())};
+    }
+    if (remove_winmm && !DeleteFileW(winmm.c_str())) {
         throw Error{WithWinError(L"无法移除盒子的 winmm.dll。", GetLastError())};
     }
     if (remove_payload && !DeleteFileW(payload.c_str())) {
@@ -265,6 +282,6 @@ bool UninstallGdib(const fs::path& game_directory, const fs::path& local_app_dat
                                      static_cast<DWORD>(error.value()))};
         }
     }
-    return remove_proxy || remove_payload || !data_to_remove.empty();
+    return remove_proxy || remove_winmm || remove_payload || !data_to_remove.empty();
 }
 }

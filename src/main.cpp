@@ -1,5 +1,4 @@
 #include "helper.h"
-#include "bd_dialog.h"
 #include "resource.h"
 #include "steam_guide.h"
 
@@ -52,9 +51,6 @@ void AddMaintenanceTips(HWND window) {
         const wchar_t* text;
     } tips[] = {
         {IDC_MIGRATE, L"从 IAGD 存档生成待导入文件。下次启动游戏时，盒子会自动去重并导入装备。"},
-        {IDC_EXPORT_RULES, L"将全部过滤方案、规则和启用状态保存为 JSON 文件，方便备份或分享。"},
-        {IDC_IMPORT_RULES, L"从 JSON 文件恢复过滤配置。确认后会替换全部现有方案和规则。"},
-        {IDC_BD_IMPORT, L"从 GrimTools 在线或本地 BD 生成精确过滤规则，也可查看和删除当前方案的规则。"},
         {IDC_UNINSTALL, L"卸载装备盒子，可选择保留或删除本机盒子数据。游戏和角色存档不受影响。"},
     };
     const auto tooltip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
@@ -90,14 +86,12 @@ struct PickerType {
     const wchar_t* pattern = nullptr;
 };
 
-fs::path ChoosePath(HWND parent, const PickerType& type, const fs::path& initial_folder = {},
-                    const wchar_t* save_name = nullptr) {
+fs::path ChoosePath(HWND parent, const PickerType& type, const fs::path& initial_folder = {}) {
     ComPtr<IFileDialog> picker;
-    const auto& clsid = save_name ? CLSID_FileSaveDialog : CLSID_FileOpenDialog;
-    if (FAILED(CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&picker)))) {
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&picker)))) {
         throw Error{L"无法打开 Windows 文件选择窗口。"};
     }
-    const DWORD mode = save_name ? FOS_OVERWRITEPROMPT : (type.pattern ? FOS_FILEMUSTEXIST : FOS_PICKFOLDERS);
+    const DWORD mode = type.pattern ? FOS_FILEMUSTEXIST : FOS_PICKFOLDERS;
     const auto options = FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR | mode;
     if (FAILED(picker->SetOptions(options))) {
         throw Error{L"无法配置 Windows 文件选择窗口。"};
@@ -106,10 +100,6 @@ fs::path ChoosePath(HWND parent, const PickerType& type, const fs::path& initial
     if (type.pattern) {
         const COMDLG_FILTERSPEC filter{type.label, type.pattern};
         picker->SetFileTypes(1, &filter);
-    }
-    if (save_name) {
-        picker->SetDefaultExtension(L"json");
-        picker->SetFileName(save_name);
     }
     ComPtr<IShellItem> initial;
     if (!initial_folder.empty() &&
@@ -137,7 +127,7 @@ void Refresh(HWND window, const State& state) {
     SetDlgItemTextW(window, IDC_ZIP_PATH, state.zip_path.c_str());
     std::wstring target_version;
     if (state.package) {
-        target_version = std::wstring(EditionLabel(state.package->edition)) + L" 适配 v" + state.package->version +
+        target_version = L"安装包参考版本：v" + state.package->version +
                          L"（x64）  ·  Steam 构建 " + std::to_wstring(state.package->steam_build);
     }
     SetDlgItemTextW(window, IDC_ZIP_VERSION, target_version.c_str());
@@ -154,6 +144,7 @@ void Refresh(HWND window, const State& state) {
     const auto local_version = game ? L"当前游戏：" + GameVersionText(*game, state.package ? &*state.package : nullptr)
                                     : L"当前游戏：未识别";
     SetDlgItemTextW(window, IDC_GAME_VERSION, local_version.c_str());
+    SetDlgItemTextW(window, IDC_GAME_FINGERPRINTS, game ? GameFingerprintText(*game).c_str() : L"");
 
     std::wstring status;
     if (!state.zip_error.empty()) {
@@ -161,20 +152,15 @@ void Refresh(HWND window, const State& state) {
     } else if (!game) {
         status = game_error;
     } else if (state.package) {
-        const auto issues = CompatibilityIssues(*game, *state.package);
-        if (issues.empty()) {
-            try {
-                CheckInstallTarget(state.game_directory, state.package->edition);
-                status = L"版本匹配。请先退出 Grim Dawn，再点击「安装 / 更新」。";
-                EnableWindow(GetDlgItem(window, IDC_INSTALL), TRUE);
-            } catch (const Error& error) {
-                status = error.message;
-            }
-        } else {
-            status = L"版本不匹配，无法安装。请选择适配当前游戏的 ZIP。";
-            for (const auto& issue : issues) {
-                status += L"\r\n" + issue;
-            }
+        try {
+            CheckInstallTarget(state.game_directory);
+            status = MatchesBaseline(*game, *state.package)
+                ? L"游戏与安装包参考版本一致。"
+                : L"游戏版本、Steam 构建号或模块指纹与参考值不同，仍可安装。";
+            status += L"\r\n请先退出 Grim Dawn，再点击「安装 / 更新」。";
+            EnableWindow(GetDlgItem(window, IDC_INSTALL), TRUE);
+        } catch (const Error& error) {
+            status = error.message;
         }
     }
     SetDlgItemTextW(window, IDC_STATUS, status.c_str());
@@ -315,15 +301,6 @@ void MigrateInventory(HWND window) {
     MessageBoxW(window, details.c_str(), L"IAGD 迁移准备", MB_OK | MB_ICONINFORMATION);
 }
 
-void ExportRules(HWND window) {
-    const auto destination = ChoosePath(window, {L"导出过滤规则", L"过滤规则 JSON", L"*.json"},
-                                        {}, L"filter_rules.json");
-    if (!destination.empty()) {
-        ExportFilterRules(destination, LocalAppData());
-        SetDlgItemTextW(window, IDC_STATUS, (L"过滤规则已导出至\r\n" + destination.wstring()).c_str());
-    }
-}
-
 bool ConfirmAction(HWND window, const wchar_t* title, const wchar_t* question,
                    const std::wstring& details, const wchar_t* action) {
     const TASKDIALOG_BUTTON button{IDOK, action};
@@ -346,28 +323,10 @@ bool ConfirmAction(HWND window, const wchar_t* title, const wchar_t* question,
     return selected == IDOK;
 }
 
-void ImportRules(HWND window) {
-    const auto source = ChoosePath(window, {L"选择要导入的过滤规则", L"过滤规则 JSON", L"*.json"});
-    if (source.empty()) return;
-    const auto result = ImportFilterRules(source, LocalAppData(), [&](bool replace) {
-        const auto details = replace
-            ? L"导入将覆盖盒子中所有现有的过滤方案、规则和启用状态。助手不会自动备份。\n"
-              L"如需保留原规则，请取消并先点击「导出过滤规则」。"
-            : L"盒子将使用所选文件中的过滤方案、规则和启用状态。";
-        return ConfirmAction(window, L"导入过滤规则", replace ? L"要覆盖现有过滤规则吗？" : L"要导入过滤规则吗？",
-                             std::wstring(details) + L"\n\n所选文件\n" + source.wstring(),
-                             replace ? L"覆盖并导入" : L"确认导入");
-    });
-    const auto status = result == RuleImportResult::imported ? L"过滤规则已导入，下次启动游戏时生效。"
-                      : result == RuleImportResult::cancelled ? L"已取消导入，过滤规则未更改。"
-                                                              : L"选择的是当前过滤配置，未作更改。";
-    SetDlgItemTextW(window, IDC_STATUS, status);
-}
-
 void Uninstall(HWND window, const State& state) {
     constexpr int keep = 201, erase = 202;
     constexpr TASKDIALOG_BUTTON choices[] = {
-        {keep, L"仅卸载盒子，保留盒子数据（推荐）\n保留盒子装备库、过滤规则、备份和待导入任务，方便以后重装。"},
+        {keep, L"仅卸载盒子，保留盒子数据（推荐）\n保留盒子装备库、设置、备份和待导入任务，方便以后重装。"},
         {erase, L"卸载盒子并删除盒子在本机的数据…\n将永久删除盒子本地装备库和设置，下一步需要确认。"}
     };
     constexpr auto game_notice = L"不会卸载《恐怖黎明》，也不会删除游戏角色、游戏存档或 Steam 云端数据。";
@@ -388,7 +347,7 @@ void Uninstall(HWND window, const State& state) {
     }
     if (selected == keep || selected == erase) {
         if (selected == erase && !ConfirmAction(window, L"卸载盒子", L"确定永久删除这台电脑上的盒子数据吗？",
-                std::wstring(L"将删除盒子数据目录内的全部文件，包括本地装备库、过滤规则、备份、"
+                std::wstring(L"将删除盒子数据目录内的全部文件，包括本地装备库、设置、备份、"
                              L"待导入任务、导入历史和云端装备库的本机副本。此操作无法撤销。\n\n") + game_notice,
                 L"卸载盒子并删除盒子数据")) return;
         const bool removed = UninstallGdib(state.game_directory, LocalAppData(), selected == keep);
@@ -442,22 +401,13 @@ INT_PTR CALLBACK DialogProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
             case IDC_MIGRATE:
                 MigrateInventory(window);
                 return TRUE;
-            case IDC_EXPORT_RULES:
-                ExportRules(window);
-                return TRUE;
-            case IDC_IMPORT_RULES:
-                ImportRules(window);
-                return TRUE;
-            case IDC_BD_IMPORT:
-                ShowGrimToolsImport(window);
-                return TRUE;
             case IDC_UNINSTALL:
                 Uninstall(window, *state);
                 return TRUE;
             case IDC_INSTALL:
                 if (state->package && IsWindowEnabled(GetDlgItem(window, IDC_INSTALL))) {
-                    InstallPackage(state->game_directory, *state->package);
-                    const auto result = std::wstring(EditionLabel(state->package->edition)) + L" 安装 / 更新完成。";
+                    InstallPackage(state->game_directory, LocalAppData(), *state->package);
+                    const std::wstring result = L"盒子安装 / 更新完成。";
                     const auto status = result + L"\r\n盒子会随游戏启动。可以关闭安装助手，直接从 Steam 启动游戏。";
                     SetDlgItemTextW(window, IDC_STATUS, status.c_str());
                     try {
@@ -491,10 +441,6 @@ INT_PTR CALLBACK DialogProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
 }
 }
 
-std::filesystem::path helper::ChooseGrimToolsJson(HWND parent) {
-    return ChoosePath(parent, {L"选择 GrimTools BD 原始数据", L"GrimTools BD JSON", L"*.json"});
-}
-
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     if (!Is64BitWindows()) {
         return DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_UNSUPPORTED_SYSTEM), nullptr,
@@ -504,8 +450,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         MessageBoxW(nullptr, L"无法初始化 Windows 界面。", kTitle, MB_OK | MB_ICONERROR);
         return 1;
     }
-    const INITCOMMONCONTROLSEX controls{sizeof(INITCOMMONCONTROLSEX),
-                                        ICC_STANDARD_CLASSES | ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES};
+    const INITCOMMONCONTROLSEX controls{sizeof(INITCOMMONCONTROLSEX), ICC_STANDARD_CLASSES | ICC_BAR_CLASSES};
     InitCommonControlsEx(&controls);
     State state;
     int count = 0;
