@@ -48,6 +48,7 @@ Bytes ReadFile(const fs::path& path, std::size_t limit);
 bool IsX64Dll(const Bytes& bytes);
 Fingerprint ReadFingerprint(const Bytes& bytes);
 ProxyKind IdentifyProxy(const Bytes& bytes);
+bool IsLegacyWinmmProxy(const Bytes& bytes);
 bool IsDottedVersion(std::string_view version);
 
 fs::path FindSteamGame();

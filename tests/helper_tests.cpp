@@ -355,11 +355,14 @@ void RunTests() {
     const auto manifest = AsBytes(R"({"gameVersion":"9.8.7.6","architecture":"x64","steamBuildId":12345,
       "modules":{"Game.dll":{"size":512,"peTimestamp":"0x12345678"},
                  "Engine.dll":{"size":512,"peTimestamp":"0x12345679"}}})");
-    auto gdia_proxy = Module(1, "GDIA_DLL [proxy] GDIA.dll not found");
+    auto gdia_proxy = Module(1, "GDIA_DLL [proxy] LoadLibrary");
     constexpr wchar_t gdia_log[] = L"gdia_proxy.log";
     std::memcpy(gdia_proxy.data() + 448, gdia_log, sizeof(gdia_log));
+    const auto gdia_log_only = Module(1, "gdia_proxy.log");
+    const auto gdia_dll_only = Module(1, "GDIA.dll");
     const auto old_proxy = Module(2, "GDIB_WINMM_PROXY_V1");
     const auto gdib_proxy = Module(3, "GDIB_D3DCOMPILER43_PROXY_V1");
+    const auto mixed_proxy = Module(3, "GDIB_D3DCOMPILER43_PROXY_V1 GDIB_WINMM_PROXY_V1");
     const auto zip_path = sandbox.path / L"动作产物.zip";
     Write(zip_path, Archive({{"GDIA.dll", Module(1)}, {"winmm.dll", gdia_proxy}, {"game-version.json", manifest}}));
     Rejected([&] { ReadPackage(zip_path); }, L"旧版");
@@ -405,6 +408,8 @@ void RunTests() {
     Rejected([&] { ReadPackage(zip_path); }, L"d3dcompiler_43.dll");
     Write(zip_path, Archive({{"GDIB.dll", Module(2)}, {"d3dcompiler_43.dll", old_proxy}, {"game-version.json", manifest}}));
     Rejected([&] { ReadPackage(zip_path); }, L"归属");
+    Write(zip_path, Archive({{"GDIB.dll", Module(2)}, {"d3dcompiler_43.dll", mixed_proxy}, {"game-version.json", manifest}}));
+    Rejected([&] { ReadPackage(zip_path); }, L"归属");
     Write(zip_path, Archive({{"GDIB.dll", Module(2)}, {"d3dcompiler_43.dll", gdib_proxy},
                              {"winmm.dll", old_proxy}, {"game-version.json", manifest}}));
     Rejected([&] { ReadPackage(zip_path); }, L"d3dcompiler_43.dll");
@@ -438,12 +443,14 @@ void RunTests() {
     Check(ReadFile(proxy, 512) == foreign_proxy && ReadFile(winmm, 512) == old_proxy && !fs::exists(current),
           "preflight refuses an occupied target before removing winmm");
     fs::remove(proxy);
-    {
+    for (const auto& locked_winmm : {old_proxy, gdia_log_only}) {
+        Write(winmm, locked_winmm);
         const auto blocked = lock_file(winmm);
-        Rejected([&] { InstallPackage(directory, app_data, gdib); }, L"winmm.dll");
-        Check(!fs::exists(current) && !fs::exists(proxy) && ReadFile(winmm, 512) == old_proxy,
+        Rejected([&] { InstallPackage(directory, app_data, gdib); }, L"无法删除旧版 winmm.dll，安装已停止。");
+        Check(!fs::exists(current) && !fs::exists(proxy) && ReadFile(winmm, 512) == locked_winmm,
               "cannot deploy while legacy winmm cannot be removed");
     }
+    Write(winmm, old_proxy);
     Write(proxy, gdib_proxy);
     {
         const auto blocked = lock_file(proxy);
@@ -469,15 +476,14 @@ void RunTests() {
     InstallPackage(directory, app_data, update);
     Check(ReadFile(current, 512) == update.payload, "replace existing GDIB payload");
 
-    Write(winmm, gdia_proxy);
-    InstallPackage(directory, app_data, gdib);
-    Check(!fs::exists(winmm) && ReadFile(legacy, 512) == Module(1) &&
-          ReadFile(save, 512) == AsBytes("fictional inventory"), "remove verified legacy GDIA proxy only");
-    const auto ambiguous = Module(1, "GDIA.dll gdia_proxy.log [proxy] LoadLibrary");
-    Write(winmm, ambiguous);
-    InstallPackage(directory, app_data, gdib);
-    Check(ReadFile(winmm, 512) == ambiguous && ReadFile(psapi, 512) == psapi_bytes,
-          "leave weak GDIA matches and psapi untouched");
+    for (const auto& legacy_winmm : {gdia_proxy, gdia_log_only, gdia_dll_only, mixed_proxy}) {
+        Write(winmm, legacy_winmm);
+        InstallPackage(directory, app_data, gdib);
+        Check(!fs::exists(winmm) && ReadFile(proxy, 512) == gdib.proxy && ReadFile(current, 512) == gdib.payload,
+              "remove winmm recognized by previous helpers before deploying the new DLLs");
+    }
+    Check(ReadFile(legacy, 512) == Module(1) && ReadFile(save, 512) == AsBytes("fictional inventory") &&
+          ReadFile(psapi, 512) == psapi_bytes, "preserve GDIA data and psapi while removing the legacy proxy");
 
     TestMigration(sandbox.path);
 

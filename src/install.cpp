@@ -196,17 +196,18 @@ void InstallPackage(const fs::path& game_directory, const fs::path& local_app_da
         backup.Write(ReadFile(payload, kMaxDllSize));
     }
 
-    // 新文件全部就绪后再清理旧代理，任一替换失败时恢复原来的组合。
+    // 先移除旧代理，再将暂存的新版 DLL 移到正式路径。替换失败时恢复原来的组合。
     const auto winmm = proxy.parent_path() / L"winmm.dll";
     StagedFile winmm_backup(proxy.parent_path());
     bool removed_winmm = false;
     if (ExistingFile(winmm)) {
         const auto bytes = ReadFile(winmm, kMaxDllSize);
-        const auto kind = IdentifyProxy(bytes);
-        if (kind == ProxyKind::gdibWinmm || kind == ProxyKind::gdiaWinmm) {
+        if (IsLegacyWinmmProxy(bytes)) {
             winmm_backup.Write(bytes);
             if (!DeleteFileW(winmm.c_str())) {
-                throw Error{WithWinError(L"无法删除旧版 winmm.dll，安装已停止。", GetLastError())};
+                const auto code = GetLastError();
+                throw Error{WithWinError(L"无法删除旧版 winmm.dll，安装已停止。\n" + winmm.wstring() +
+                                         L"\n请关闭占用此文件的程序，检查文件权限后重试。", code)};
             }
             removed_winmm = true;
         }

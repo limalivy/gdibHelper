@@ -9,6 +9,7 @@
 namespace helper {
 namespace {
 constexpr std::size_t kPeHeadersSize = sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER) + sizeof(WORD);
+constexpr std::string_view kGdibWinmmMarker = "GDIB_WINMM_PROXY_V1";
 
 template <typename T>
 T At(const Bytes& bytes, std::size_t offset) {
@@ -24,6 +25,12 @@ bool Contains(const Bytes& bytes, std::string_view marker) {
 bool Contains(const Bytes& bytes, std::wstring_view marker) {
     return Contains(bytes, std::string_view(reinterpret_cast<const char*>(marker.data()),
                                             marker.size() * sizeof(wchar_t)));
+}
+
+bool HasGdiaProxyMarkers(const Bytes& bytes) {
+    return (Contains(bytes, "gdia_proxy.log") || Contains(bytes, L"gdia_proxy.log")) &&
+           (Contains(bytes, "GDIA_DLL") || Contains(bytes, L"GDIA_DLL")) &&
+           (Contains(bytes, "[proxy] GDIA.dll not found") || Contains(bytes, "[proxy] LoadLibrary"));
 }
 }
 
@@ -77,17 +84,19 @@ ProxyKind IdentifyProxy(const Bytes& bytes) {
         return ProxyKind::unknown;
     }
     const bool current = Contains(bytes, "GDIB_D3DCOMPILER43_PROXY_V1");
-    const bool winmm = Contains(bytes, "GDIB_WINMM_PROXY_V1");
+    const bool winmm = Contains(bytes, kGdibWinmmMarker);
     if (current && winmm) return ProxyKind::unknown;
     if (current) return ProxyKind::gdibD3dCompiler;
     if (winmm) return ProxyKind::gdibWinmm;
-    // 旧 GDIA 代理没有专用标记。日志名、环境变量和诊断文案必须同时存在。
-    if ((Contains(bytes, "gdia_proxy.log") || Contains(bytes, L"gdia_proxy.log")) &&
-        (Contains(bytes, "GDIA_DLL") || Contains(bytes, L"GDIA_DLL")) &&
-        (Contains(bytes, "[proxy] GDIA.dll not found") || Contains(bytes, "[proxy] LoadLibrary"))) {
-        return ProxyKind::gdiaWinmm;
-    }
+    if (HasGdiaProxyMarkers(bytes)) return ProxyKind::gdiaWinmm;
     return ProxyKind::unknown;
+}
+
+bool IsLegacyWinmmProxy(const Bytes& bytes) {
+    // 安装时按旧版助手的规则识别 winmm.dll，并兼容已有的宽字符日志标记。
+    return IsX64Dll(bytes) &&
+           (Contains(bytes, kGdibWinmmMarker) || Contains(bytes, "gdia_proxy.log") ||
+            Contains(bytes, "GDIA.dll") || HasGdiaProxyMarkers(bytes));
 }
 
 bool IsDottedVersion(std::string_view version) {
