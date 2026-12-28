@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(GDIBHelper VERSION 1.0.2 LANGUAGES C CXX RC)
+project(GDIBHelper VERSION 1.0.3 LANGUAGES C CXX RC)
 
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
     message(FATAL_ERROR "请使用 Visual C++ 的 Win32 工具链构建盒子助手（-A Win32）。")
